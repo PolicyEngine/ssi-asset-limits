@@ -63,8 +63,12 @@ same US model and population file: policyengine-us 2.2.1 (wheel SHA-256
 to 3.33.0. Running the published runner on both, over every household with a
 new recipient and 2,000 sampled others, gives identical SSI, poverty and
 reform changes; one household's income tax differs by $84 in every scenario
-(`results/runtime-check-6.3.3/`). Microcosm has published no newer release to
-`latest.json` since 2026-09-15.
+(`results/runtime-check-6.3.3/`). As of 2026-12-13 the latest release,
+policyengine.py 6.27.1, still certifies the same population file, with
+policyengine-us 2.2.3, policyengine-core 3.43.0 and spm-calculator 1.1.0. On
+the same households its outputs match 6.3.3's exactly
+(`results/runtime-check-6.27.1/`). Microcosm's national default in
+`releases.json` is still `populace-us-2024-spm-20260915`.
 
 ## Comparisons
 
