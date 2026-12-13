@@ -216,6 +216,29 @@ def test_unverifiable_fingerprint_cannot_supply_measurements(inputs):
         assert report["items"][key]["status"] == "unknown"
 
 
+@pytest.mark.parametrize("provenance", [{}, {"dataset_sha256": ""}, None])
+def test_g4_needs_the_runs_dataset_hash(inputs, provenance):
+    run, checks, frame, review = inputs
+    path = run / "run_metadata.json"
+    metadata = json.loads(path.read_text())
+    metadata["provenance"] = provenance
+    path.write_text(json.dumps(metadata))
+    # The fingerprint covers outputs and chunks, not the metadata file.
+    result = gate.evaluate_gate(run, checks, frame, review)
+    assert not result["passed"]
+    assert "no dataset SHA-256" in result["note"]
+    assert result["items"]["G4"]["status"] == "unknown"
+
+
+def test_unverified_run_still_checks_the_frame(inputs, tmp_path):
+    run, checks, _, review = inputs
+    (run / "chunk.h5").unlink()
+    other = write_frame(tmp_path / "other.h5", storage="fixed")
+    result = gate.evaluate_gate(run, checks, other, review)
+    assert result["items"]["G4"]["status"] == "unknown"
+    assert "SHA-256" in result["note"]
+
+
 def test_g4_rejects_a_frame_from_another_run(inputs, tmp_path):
     run, checks, _, review = inputs
     other = write_frame(tmp_path / "other.h5", storage="fixed")
@@ -283,7 +306,7 @@ def test_committed_checks_are_diagnostic_only(tmp_path):
     assert items["G4"]["status"] == items["G6"]["status"] == "unknown"
 
 
-def test_release_diagnostics_use_the_builds_own_references(capsys):
+def test_release_preview_uses_the_gates_benchmarks(capsys):
     assert gate.main(["--release-holdouts", str(HOLDOUTS)]) == 0
     preview = gate.release_preview(HOLDOUTS)
     assert preview["passed"] is None
@@ -297,9 +320,31 @@ def test_release_diagnostics_use_the_builds_own_references(capsys):
     assert round(items["G1"]["measured"]["18-64"]) == 4_748_357
     assert items["G1"]["benchmark"] == gate.COUNTS
     assert round(items["G3"]["measured"], 1) == 37.9
-    assert round(items["G3"]["benchmark"], 1) == 57.1
+    assert items["G3"]["benchmark"] == gate.OVERLAP_PCT
     assert round(items["G4"]["measured"], 1) == 70.4
-    assert round(items["G4"]["benchmark"], 1) == 56.2
+    assert items["G4"]["benchmark"] == gate.MARRIED_PCT
+    # The build's own references appear as context only.
+    assert "56.16%" in items["G4"]["difference"]
+    assert "57.13%" in items["G3"]["difference"]
+
+
+def test_a_build_cannot_move_the_preview_benchmark(tmp_path):
+    for file in HOLDOUTS.glob("*.json"):
+        data = json.loads(file.read_text())
+        for band in data.get("age_bands") or []:
+            # Retarget every band to what the build delivered or measured.
+            if "selected_recipient_weight" in band:
+                band["target"] = band["selected_recipient_weight"]
+            if "share" in band:
+                band["benchmark_share"] = band["share"]
+        marital = data.get("marital_status_65_plus") or {}
+        for sex in marital.get("by_sex") or []:
+            for status in sex["statuses"]:
+                status["benchmark_share"] = status["share"]
+        (tmp_path / file.name).write_text(json.dumps(data))
+    items = gate.release_preview(tmp_path)["items"]
+    assert items["G1"]["by_age"] == {"18-64": "fail", "65+": "pass"}
+    assert items["G3"]["status"] == items["G4"]["status"] == "fail"
 
 
 def test_release_diagnostics_missing_is_unknown(tmp_path):

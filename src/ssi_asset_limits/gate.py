@@ -270,6 +270,22 @@ def _items(checks: Path | None, frame: Path | None, review: Path | None):
     }
 
 
+def _run_frame(run_dir: Path, frame: Path | None) -> tuple[Path | None, str]:
+    """Use the frame only when the run records its SHA-256 and it matches."""
+    if frame is None or not frame.is_file():
+        return None, ""
+    path = run_dir / "run_metadata.json"
+    metadata = json.loads(path.read_text()) if path.is_file() else {}
+    digest = (metadata.get("provenance") or {}).get("dataset_sha256")
+    if not digest:
+        return None, " G4 is unknown. The run records no dataset SHA-256."
+    # Hash the original bytes in a stream. Only project the G4 columns
+    # into memory once we know this is the run's frame.
+    if sha256_file(frame) != digest:
+        return None, " G4 is unknown. The frame SHA-256 differs from the run."
+    return frame, ""
+
+
 def evaluate_gate(
     run_dir: Path,
     checks_dir: Path,
@@ -280,20 +296,13 @@ def evaluate_gate(
         verify_run_fingerprint(checks_dir, run_dir)
     except FileNotFoundError as error:
         note = f"Cannot verify checks. Missing {error.filename}."
-        items = _items(None, frame, review)
+        checks = None
     else:
         note = f"Verified the check fingerprint against {run_dir}."
-        if frame and frame.is_file():
-            metadata = json.loads((run_dir / "run_metadata.json").read_text())
-            digest = metadata.get("provenance", {}).get("dataset_sha256")
-            # Hash the original bytes in a stream. Only project the G4
-            # columns into memory once we know this is the run's frame.
-            if digest and sha256_file(frame) != digest:
-                note += (
-                    " G4 is unknown. The frame SHA-256 differs from the run."
-                )
-                frame = None
-        items = _items(checks_dir, frame, review)
+        checks = checks_dir
+    frame, frame_note = _run_frame(run_dir, frame)
+    items = _items(checks, frame, review)
+    note += frame_note
     return {
         "mode": "gate",
         "passed": gate_passes(items),
@@ -308,19 +317,24 @@ def _diagnostic(directory: Path, name: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _preview_share(row, tolerance, source, difference):
-    def percent(key):
-        fraction = _number(row.get(key), 1)
-        if fraction is None:
-            return None
-        return float(100 * Decimal(str(fraction)))
+def _percent(row: dict, key: str) -> float | None:
+    fraction = _number(row.get(key), 1)
+    if fraction is None:
+        return None
+    return float(100 * Decimal(str(fraction)))
 
+
+def _preview_share(row, benchmark, tolerance, source, difference):
+    # Judge the build against the gate's own benchmark, so a build that
+    # changes its reference cannot change what the preview tests.
     return {
-        **_share(
-            percent("share"), percent("benchmark_share"), tolerance, source
-        ),
+        **_share(_percent(row, "share"), benchmark, tolerance, source),
         "difference": difference,
     }
+
+
+def _reference(value) -> str:
+    return "none" if value is None else f"{value:.2f}%"
 
 
 def release_preview(directory: Path) -> dict:
@@ -337,12 +351,16 @@ def release_preview(directory: Path) -> dict:
             k: _number(v.get("selected_recipient_weight"))
             for k, v in selected.items()
         },
-        {k: _number(v.get("target")) for k, v in selected.items()},
-        take_up,
+        COUNTS,
+        f"{take_up} / {COUNT_SOURCE}",
     )
+    targets = _display(
+        {k: _number(v.get("target")) for k, v in selected.items()}
+    ).replace("<br>", ", ")
     counts["difference"] = (
-        "Take-up counts selected recipients on the build’s weights. "
-        "The gate counts people with a positive simulated 2026 SSI payment."
+        "Take-up counts selected recipients on the build’s weights, against "
+        f"the build’s own targets ({targets}). The gate counts people with a "
+        "positive simulated 2026 SSI payment."
     )
     overlap = _diagnostic(directory, social_security)
     population = _diagnostic(directory, structure)
@@ -352,23 +370,29 @@ def release_preview(directory: Path) -> dict:
         "source", "its ACS benchmark"
     )
     period = overlap.get("period", "the release year")
+    older = _one(overlap.get("age_bands", []), age_band="65_plus")
+    married = _one(all_sexes.get("statuses", []), status="married")
     items = {
         "G1": counts,
         "G3": _preview_share(
-            _one(overlap.get("age_bands", []), age_band="65_plus"),
+            older,
+            OVERLAP_PCT,
             OVERLAP_TOLERANCE_PP,
-            social_security,
-            f"The build counts annual SSI and Social Security in {period}. "
+            f"{social_security} / {OVERLAP_SOURCE}",
+            f"The build counts annual SSI and Social Security in {period} "
+            "and compares them with its own reference "
+            f"({_reference(_percent(older, 'benchmark_share'))}). "
             "The gate checks Social Security in the frame among people with "
             "simulated 2026 SSI.",
         ),
         "G4": _preview_share(
-            _one(all_sexes.get("statuses", []), status="married"),
+            married,
+            MARRIED_PCT,
             MARRIED_TOLERANCE_PP,
-            structure,
-            f"The build compares its married share with {reference}. "
-            "The gate counts A_MARITL codes 1–3 in the frame and uses "
-            f"{MARRIED_SOURCE} ({MARRIED_PCT}%).",
+            f"{structure} / {MARRIED_SOURCE}",
+            f"The build compares its married share with {reference} "
+            f"({_reference(_percent(married, 'benchmark_share'))}). "
+            "The gate counts A_MARITL codes 1–3 in the frame.",
         ),
     }
     release_id = population.get("release_id") or overlap.get("release_id")
