@@ -30,7 +30,21 @@ from pathlib import Path
 import pandas as pd
 
 from ssi_asset_limits.microcosm_chunks import ENTITIES, _subset_extra_table
-from ssi_asset_limits.microcosm_run import SCENARIOS, sha256_file
+from ssi_asset_limits.microcosm_run import (
+    SCENARIOS,
+    _certified_release,
+    _finished,
+    _merge_scenarios,
+    _read_marker,
+    chunks_match,
+    sha256_file,
+    verified_bundle,
+    verify_candidate,
+    write_marker,
+    write_run_metadata,
+)
+
+CANDIDATE = Path("chunks/affected_households_repaired.h5")
 
 COMPONENTS = [
     "social_security_retirement",
@@ -114,37 +128,82 @@ def build_candidate(chunk_paths: list[str], destination: Path) -> dict:
     }
 
 
-def run_scenarios(candidate: Path, workers: Path) -> None:
+def _run_scenario(candidate: Path, scenario: str, destination: Path) -> None:
+    subprocess.run(
+        [
+            "heavy",
+            "--mem",
+            "8",
+            "--",
+            sys.executable,
+            "-m",
+            "ssi_asset_limits.microcosm_run",
+            "_worker",
+            "--chunk",
+            str(candidate),
+            "--scenario",
+            scenario,
+            "--out-dir",
+            str(destination),
+        ],
+        check=True,
+    )
+
+
+def run_scenarios(
+    metadata: dict, out_dir: Path, *, run_missing: bool = False
+) -> tuple[dict, list[dict]]:
+    """Verify the candidate and workers, optionally running missing ones."""
+    bundle_id, manifest_sha256 = verified_bundle(metadata)
+    candidate = out_dir / CANDIDATE
+    summary = _read_marker(out_dir / "candidate.json")
+    candidate_sha256 = verify_candidate(candidate, summary, metadata)
+    receipts = (out_dir / "workers").glob("*/receipt.json")
+    if any(path.parent.name not in SCENARIOS for path in receipts):
+        raise ValueError("Unexpected sensitivity worker receipt")
+    workers = []
     for scenario in SCENARIOS:
-        destination = workers / scenario
-        if (destination / "receipt.json").exists():
-            continue
-        subprocess.run(
-            [
-                "heavy",
-                "--mem",
-                "8",
-                "--",
-                sys.executable,
-                "-m",
-                "ssi_asset_limits.microcosm_run",
-                "_worker",
-                "--chunk",
-                str(candidate),
-                "--scenario",
-                scenario,
-                "--out-dir",
-                str(destination),
-            ],
-            check=True,
+        destination = out_dir / "workers" / scenario
+        path = destination / "receipt.json"
+        if run_missing and not path.exists():
+            _run_scenario(candidate, scenario, destination)
+        receipt = _finished(
+            destination,
+            candidate,
+            scenario,
+            bundle_id,
+            bundle_manifest_sha256=manifest_sha256,
         )
+        if receipt is None or receipt["chunk_sha256"] != candidate_sha256:
+            raise ValueError(
+                f"{scenario}: worker bundle, candidate or output hash mismatch"
+            )
+        receipt["finished_at"] = datetime.fromtimestamp(
+            path.stat().st_mtime, UTC
+        ).isoformat()
+        workers.append(receipt)
+    commits = {receipt.get("code_commit") for receipt in workers}
+    if len(commits) != 1 or None in commits:
+        raise ValueError(
+            f"workers ran under commits {sorted(map(str, commits))}"
+        )
+    if any(receipt.get("code_dirty") is not False for receipt in workers):
+        raise ValueError("a worker ran with uncommitted changes")
+    return summary, workers
 
 
-def splice(certified: Path, workers: Path, out_dir: Path) -> None:
-    """Replace the affected households' rows in the certified run's tables."""
-
-    from ssi_asset_limits.microcosm_run import _merge_scenarios
-
+def splice(
+    certified: Path,
+    metadata: dict,
+    out_dir: Path,
+    *,
+    run_missing: bool = False,
+) -> None:
+    """Replace affected households only after checking all three scenarios."""
+    if (out_dir / "run_metadata.json").exists():
+        raise ValueError("out-dir already contains a completed run")
+    run_scenarios(metadata, out_dir, run_missing=run_missing)
+    workers = out_dir / "workers"
     for name, identifier in (
         ("persons", "person_id"),
         ("households", "household_id"),
@@ -165,37 +224,40 @@ def main() -> None:
     certified, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
     out_dir.mkdir(parents=True, exist_ok=True)
     metadata = json.loads((certified / "run_metadata.json").read_text())
-    candidate = out_dir / "chunks" / "affected_households_repaired.h5"
+    if (out_dir / "run_metadata.json").exists():
+        raise ValueError("out-dir already contains a completed run")
+    diagnostics = metadata["diagnostics"]
+    if diagnostics.get("variant") is not None:
+        raise ValueError("Expected a certified run, got a sensitivity")
+    release = _certified_release()
+    if verified_bundle(metadata) != (release.bundle_id, release.source_sha256):
+        raise ValueError("Installed bundle differs from the certified run")
+    source_sha256 = metadata["provenance"]["dataset_sha256"]
+    if diagnostics.get("source_sha256") != source_sha256:
+        raise ValueError("Certified source does not match provenance")
+    candidate = out_dir / CANDIDATE
     if not candidate.exists():
-        summary = build_candidate(
-            metadata["diagnostics"]["chunk_paths"], candidate
+        if not chunks_match(diagnostics):
+            raise ValueError("Certified source chunks failed verification")
+        marker = out_dir / "candidate.json"
+        marker.unlink(missing_ok=True)
+        summary = build_candidate(diagnostics["chunk_paths"], candidate)
+        summary.update(
+            source_sha256=source_sha256,
+            bundle_manifest_sha256=release.source_sha256,
         )
-        (out_dir / "candidate.json").write_text(json.dumps(summary, indent=2))
-    run_scenarios(candidate, out_dir / "workers")
-    splice(certified, out_dir / "workers", out_dir)
+        write_marker(marker, summary)
+    splice(certified, metadata, out_dir, run_missing=True)
     write_metadata(certified, metadata, out_dir)
 
 
 def write_metadata(certified: Path, metadata: dict, out_dir: Path) -> None:
     """Describe this rerun, not the certified run it was spliced into."""
 
-    workers = []
-    for path in sorted((out_dir / "workers").glob("*/receipt.json")):
-        receipt = json.loads(path.read_text())
-        receipt["finished_at"] = datetime.fromtimestamp(
-            path.stat().st_mtime, UTC
-        ).isoformat()
-        workers.append(receipt)
-    commits = {receipt.get("code_commit") for receipt in workers}
-    if len(commits) != 1 or None in commits:
-        raise ValueError(
-            f"workers ran under commits {sorted(map(str, commits))}"
-        )
-    if any(receipt.get("code_dirty") for receipt in workers):
-        raise ValueError("a worker ran with uncommitted changes")
+    candidate, workers = run_scenarios(metadata, out_dir)
     provenance = dict(metadata["provenance"])
     provenance["generated_at"] = max(r["finished_at"] for r in workers)
-    provenance["code_commit"] = commits.pop()
+    provenance["code_commit"] = workers[0]["code_commit"]
     provenance["method_note"] += (
         " Sensitivity, not the certified population: households where the "
         "PUF channel erased a CPS-reported Social Security benefit were rerun "
@@ -211,18 +273,15 @@ def write_metadata(certified: Path, metadata: dict, out_dir: Path) -> None:
             "source_uri",
             "source_sha256",
             "annualization",
+            "bundle_manifest_sha256",
         )
     }
     # The certified chunks still hold the erased Social Security; the
     # repaired households are in the candidate file.
     diagnostics["certified_chunk_paths"] = certified_diagnostics["chunk_paths"]
-    diagnostics["repaired_chunk"] = str(
-        out_dir / "chunks" / "affected_households_repaired.h5"
-    )
+    diagnostics["repaired_chunk"] = str(out_dir / CANDIDATE)
     diagnostics["variant"] = "restore_cps_social_security"
-    diagnostics["candidate"] = json.loads(
-        (out_dir / "candidate.json").read_text()
-    )
+    diagnostics["candidate"] = candidate
     diagnostics["spliced_into"] = {
         "run": str(certified),
         "code_commit": metadata["provenance"]["code_commit"],
@@ -237,12 +296,7 @@ def write_metadata(certified: Path, metadata: dict, out_dir: Path) -> None:
         )
         for entity in ("person", "household")
     }
-    (out_dir / "run_metadata.json").write_text(
-        json.dumps(
-            {"provenance": provenance, "diagnostics": diagnostics}, indent=2
-        )
-        + "\n"
-    )
+    write_run_metadata(out_dir, provenance, diagnostics)
 
 
 if __name__ == "__main__":

@@ -41,12 +41,15 @@ parental resources, omit the `resource_deeming` run and its `--sensitivity`
 argument. The runner refuses to apply the backport twice.
 
 The runner writes person and household tables for current law and both
-reforms in 2026. It runs households in batches, one process per batch.
+reforms in 2026. It runs one process per scenario per batch of households.
+On resume, it checks chunk and table hashes and verifies each worker's
+bundle ID and manifest hash. It rebuilds unverified batches and reruns
+workers whose receipts fail these checks.
 Every unit PolicyEngine computes
 (marital unit, tax unit, SPM unit, family) sits inside one household, and no
 published output depends on other households under the run's settings, which
 leave health benefits out of household income; so batching gives the same
-answer as a single run. Each batch is admitted with 18 GB of memory.
+answer as a single run. Each worker is admitted with 18 GB of memory.
 
 `ssi-asset-limits-admin-checks` compares the run's current-law caseload with
 SSA tables it is not targeted to, and records the hashes of the run tables

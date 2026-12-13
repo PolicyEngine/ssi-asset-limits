@@ -28,12 +28,15 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from importlib.resources import files
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
 
 SCENARIOS = ("baseline", "ten_twenty", "no_limit")
+WORKER_TABLES = ("persons", "households", "persons_diagnostics")
 YEAR = 2026
 # Structural reforms that can be layered on the certified engine for a
 # sensitivity run: name -> (module, class, what it changes). A run with a
@@ -91,6 +94,70 @@ def sha256_file(path: Path) -> str:
         for block in iter(lambda: file.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def write_marker(path: Path, data: dict) -> None:
+    """Publish a complete JSON marker in one rename on the same filesystem."""
+    stream = NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _read_marker(path: Path) -> dict:
+    """Treat an absent or truncated completion marker as unfinished."""
+    try:
+        marker = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return marker if isinstance(marker, dict) else {}
+
+
+def verified_bundle(metadata: dict) -> tuple[str, str]:
+    """Check a run's recorded bundle without requiring that engine locally."""
+    provenance = metadata["provenance"]
+    diagnostics = metadata["diagnostics"]
+    bundle_id = provenance.get("bundle_id")
+    version = provenance.get("policyengine_version")
+    digest = diagnostics.get("bundle_manifest_sha256")
+    workers = diagnostics.get("workers")
+    if (
+        not version
+        or bundle_id != f"us-{version}"
+        or not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or not isinstance(workers, list)
+        or not workers
+        or any(
+            not isinstance(worker, dict)
+            or worker.get("bundle_id") != bundle_id
+            or worker.get("bundle_manifest_sha256") != digest
+            for worker in workers
+        )
+    ):
+        raise ValueError("Missing or inconsistent worker bundle provenance")
+    return bundle_id, digest
+
+
+def verify_candidate(path: Path, candidate: dict, certified: dict) -> str:
+    """Bind the repaired population to the certified bundle and source."""
+    if not path.is_file():
+        raise ValueError(f"repaired chunk {path} is missing")
+    digest = sha256_file(path)
+    if (
+        candidate.get("sha256") != digest
+        or candidate.get("source_sha256")
+        != certified["provenance"]["dataset_sha256"]
+        or candidate.get("bundle_manifest_sha256")
+        != certified["diagnostics"]["bundle_manifest_sha256"]
+    ):
+        raise ValueError("Candidate SHA-256, source or bundle mismatch")
+    return digest
 
 
 def peak_rss_gib() -> float:
@@ -181,15 +248,52 @@ def write_run_metadata(
         )
     out_dir.mkdir(parents=True, exist_ok=True)
     destination = out_dir / "run_metadata.json"
-    destination.write_text(
-        json.dumps(
-            {"provenance": provenance, "diagnostics": diagnostics},
-            indent=2,
-            allow_nan=False,
-        )
-        + "\n"
+    write_marker(
+        destination, {"provenance": provenance, "diagnostics": diagnostics}
     )
     return destination
+
+
+def _certified_runtime(release) -> str:
+    """Check the carrier and every package selected by the US extra."""
+    source = (
+        files("policyengine")
+        .joinpath("data", "bundle", "manifest.json")
+        .read_bytes()
+    )
+    if release.source_sha256 != hashlib.sha256(source).hexdigest():
+        raise ValueError("US release and packaged bundle manifest disagree")
+    bundle = json.loads(source)
+    us = bundle.get("extras", {}).get("us", [])
+    required = {"policyengine-core", "policyengine-us", "spm-calculator"}
+    if not required.issubset(us):
+        raise ValueError("Incomplete US bundle runtime dependencies")
+
+    versions = {}
+    for name in ("policyengine", *us):
+        pin = bundle.get("packages", {}).get(name, {}).get("version")
+        try:
+            installed = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise ValueError(f"Missing US bundle package {name}") from exc
+        if not pin or pin != installed:
+            raise ValueError(
+                f"Installed {name} {installed} does not match US bundle "
+                f"version {pin}"
+            )
+        versions[name] = installed
+    runtime = versions["policyengine"]
+    if (
+        bundle.get("bundle_version") != runtime
+        or bundle.get("policyengine_version") != runtime
+        or release.policyengine_version != runtime
+        or release.bundle_id != f"us-{runtime}"
+    ):
+        raise ValueError(
+            f"Installed policyengine {runtime} does not match US bundle "
+            f"{release.bundle_id} for {release.policyengine_version}"
+        )
+    return versions["policyengine-us"]
 
 
 def _certified_release():
@@ -197,13 +301,7 @@ def _certified_release():
     from policyengine.provenance.manifest import get_release_manifest
 
     release = get_release_manifest("us")
-    runtime = importlib.metadata.version("policyengine")
-    model = importlib.metadata.version("policyengine-us")
-    if not release.bundle_id or release.policyengine_version != runtime:
-        raise ValueError(
-            f"Installed policyengine {runtime} does not match the US bundle "
-            f"for policyengine {release.policyengine_version}"
-        )
+    model = _certified_runtime(release)
     certification = release.certification
     if (
         release.model_package.name != "policyengine-us"
@@ -234,7 +332,10 @@ def _certified_release():
 
 
 def certified_provenance() -> dict:
-    release = _certified_release()
+    return _provenance(_certified_release())
+
+
+def _provenance(release) -> dict:
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True
     ).strip()
@@ -286,9 +387,13 @@ def prepare(
     source = materialize_dataset("us", data_dir=data_dir)
     if sha256_file(Path(source.path)) != dataset.sha256:
         raise ValueError("materialized dataset sha256 mismatch")
+    manifest_path = out_dir / "chunk_manifest.json"
+    manifest_path.unlink(missing_ok=True)
     manifest = split_household_dataset(
         Path(source.path), out_dir / "chunks" / "population", chunk_size
     )
+    for chunk in manifest["chunks"]:
+        chunk["sha256"] = sha256_file(Path(chunk["path"]))
     manifest.update(
         {
             "source_uri": source.source_uri,
@@ -297,9 +402,7 @@ def prepare(
             "preparation_wall_seconds": time.monotonic() - started,
         }
     )
-    (out_dir / "chunk_manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n"
-    )
+    write_marker(manifest_path, manifest)
 
 
 def _periods(simulation, name: str) -> list[str | int]:
@@ -388,6 +491,7 @@ def run_worker(
 
     started = time.monotonic()
     release = _certified_release()
+    chunk_sha256 = sha256_file(chunk)
     reforms = []
     if variant is not None:
         # The structural change goes first so the limit reform's parameters
@@ -456,16 +560,21 @@ def run_worker(
             simulation, name, "person"
         )
     destination.mkdir(parents=True, exist_ok=True)
-    for filename, frame in (
-        ("persons", persons),
-        ("households", households),
-        ("persons_diagnostics", diagnostics),
+    receipt_path = destination / "receipt.json"
+    receipt_path.unlink(missing_ok=True)
+    output_sha256 = {}
+    for name, frame in zip(
+        WORKER_TABLES, (persons, households, diagnostics), strict=True
     ):
-        frame.to_csv(destination / f"{filename}.csv.gz", index=False)
+        path = destination / f"{name}.csv.gz"
+        frame.to_csv(path, index=False)
+        output_sha256[path.name] = sha256_file(path)
     receipt = {
         "bundle_id": release.bundle_id,
+        "bundle_manifest_sha256": release.source_sha256,
         "chunk": str(chunk),
-        "chunk_sha256": sha256_file(chunk),
+        "chunk_sha256": chunk_sha256,
+        "output_sha256": output_sha256,
         "scenario": scenario,
         "variant": variant,
         "variant_source_sha256": variant_source_sha256(variant),
@@ -477,9 +586,7 @@ def run_worker(
         ),
         "spm": simulation.policyengine_bundle["spm"],
     }
-    (destination / "receipt.json").write_text(
-        json.dumps(receipt, indent=2) + "\n"
-    )
+    write_marker(receipt_path, receipt)
     print(json.dumps(receipt), flush=True)
 
 
@@ -569,18 +676,41 @@ def _run_in_group(command: list[str]) -> int:
         raise
 
 
+def chunks_match(manifest: dict) -> bool:
+    """Verify the ordered partition that the coordinator will actually use."""
+    paths = manifest.get("chunk_paths")
+    chunks = manifest.get("chunks")
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or not all(isinstance(path, str) for path in paths)
+        or len(set(paths)) != len(paths)
+        or not isinstance(chunks, list)
+        or len(chunks) != len(paths)
+        or manifest.get("chunk_count") != len(paths)
+    ):
+        return False
+    return all(
+        isinstance(chunk, dict)
+        and chunk.get("path") == path
+        and Path(path).is_file()
+        and chunk.get("sha256") == sha256_file(Path(path))
+        for path, chunk in zip(paths, chunks, strict=True)
+    )
+
+
 def _prepared(
     manifest_path: Path, chunk_size: int, dataset_sha256: str
-) -> bool:
-    """True when an interrupted run already split the certified dataset."""
-    if not manifest_path.exists():
-        return False
-    manifest = json.loads(manifest_path.read_text())
-    return (
-        manifest.get("source_sha256") == dataset_sha256
-        and manifest.get("chunk_size") == chunk_size
-        and all(Path(path).exists() for path in manifest["chunk_paths"])
-    )
+) -> dict | None:
+    """Return only the manifest whose source and chunks we verified."""
+    manifest = _read_marker(manifest_path)
+    if (
+        manifest.get("source_sha256") != dataset_sha256
+        or manifest.get("chunk_size") != chunk_size
+        or not chunks_match(manifest)
+    ):
+        return None
+    return manifest
 
 
 def _finished(
@@ -589,24 +719,38 @@ def _finished(
     scenario: str,
     bundle_id: str,
     variant: str | None = None,
-) -> bool:
-    """A new engine can certify identical data. Check both bundle and chunk."""
-    receipt_path = destination / "receipt.json"
-    if not receipt_path.exists():
-        return False
-    receipt = json.loads(receipt_path.read_text())
-    return (
-        receipt.get("bundle_id") == bundle_id
-        and receipt.get("scenario") == scenario
-        and receipt.get("variant") == variant
-        and receipt.get("variant_source_sha256")
-        == variant_source_sha256(variant)
-        and receipt.get("chunk_sha256") == sha256_file(chunk)
-        and all(
-            (destination / f"{name}.csv.gz").exists()
-            for name in ("persons", "households", "persons_diagnostics")
-        )
-    )
+    *,
+    bundle_manifest_sha256: str | None = None,
+) -> dict | None:
+    """Return the receipt only if it still describes this worker's files."""
+    receipt = _read_marker(destination / "receipt.json")
+    outputs = receipt.get("output_sha256")
+    if (
+        receipt.get("bundle_id") != bundle_id
+        or receipt.get("scenario") != scenario
+        or receipt.get("variant") != variant
+        or receipt.get("variant_source_sha256")
+        != variant_source_sha256(variant)
+        or not isinstance(outputs, dict)
+        or not receipt.get("bundle_manifest_sha256")
+    ):
+        return None
+    if bundle_manifest_sha256 is None:
+        release = _certified_release()
+        if release.bundle_id != bundle_id:
+            return None
+        bundle_manifest_sha256 = release.source_sha256
+    if (
+        receipt["bundle_manifest_sha256"] != bundle_manifest_sha256
+        or not chunk.is_file()
+        or receipt.get("chunk_sha256") != sha256_file(chunk)
+    ):
+        return None
+    for name in WORKER_TABLES:
+        path = destination / f"{name}.csv.gz"
+        if not path.is_file() or outputs.get(path.name) != sha256_file(path):
+            return None
+    return receipt
 
 
 def run(
@@ -619,7 +763,8 @@ def run(
         raise ValueError("chunk_size must be positive")
     _check_variant(variant)
     started = time.monotonic()
-    provenance = certified_provenance()
+    release = _certified_release()
+    provenance = _provenance(release)
     if variant is not None:
         provenance["method_note"] += (
             f" Sensitivity variant, not the certified engine: "
@@ -635,14 +780,18 @@ def run(
         )
     )
     manifest_path = out_dir / "chunk_manifest.json"
-    if not _prepared(manifest_path, chunk_size, provenance["dataset_sha256"]):
+    dataset_sha256 = provenance["dataset_sha256"]
+    manifest = _prepared(manifest_path, chunk_size, dataset_sha256)
+    if manifest is None:
         prep_args = ["_prepare", "--out-dir", str(out_dir)]
         if cached_dataset:
             prep_args += ["--cached-dataset", str(cached_dataset)]
         _admitted([*prep_args, "--chunk-size", str(chunk_size)])
-    manifest = json.loads(manifest_path.read_text())
-    if manifest["source_sha256"] != provenance["dataset_sha256"]:
-        raise ValueError("Prepared dataset differs from the certified bundle")
+        manifest = _prepared(manifest_path, chunk_size, dataset_sha256)
+        if manifest is None:
+            raise ValueError(
+                "Prepared chunks differ from the certified dataset"
+            )
     receipts = []
     for index, chunk in enumerate(manifest["chunk_paths"]):
         for scenario in SCENARIOS:
@@ -651,13 +800,17 @@ def run(
                 f"chunk {index + 1}/{manifest['chunk_count']} {scenario}",
                 flush=True,
             )
-            if not _finished(
+            worker = (
                 destination,
                 Path(chunk),
                 scenario,
-                provenance["bundle_id"],
+                release.bundle_id,
                 variant,
-            ):
+            )
+            receipt = _finished(
+                *worker, bundle_manifest_sha256=release.source_sha256
+            )
+            if receipt is None:
                 worker_args = [
                     "_worker",
                     "--chunk",
@@ -670,9 +823,15 @@ def run(
                 if variant is not None:
                     worker_args += ["--variant", variant]
                 _admitted(worker_args)
-            receipt = json.loads((destination / "receipt.json").read_text())
-            if receipt["bundle_id"] != provenance["bundle_id"]:
-                raise ValueError("Worker used a different certified bundle")
+                receipt = _finished(
+                    *worker, bundle_manifest_sha256=release.source_sha256
+                )
+            if (
+                receipt is None
+                or receipt["chunk_sha256"]
+                != manifest["chunks"][index]["sha256"]
+            ):
+                raise ValueError(f"Worker failed verification: {destination}")
             receipts.append(receipt)
             if receipt["peak_rss_gib"] > WORKER_MEM_GIB:
                 raise RuntimeError(
@@ -691,6 +850,7 @@ def run(
     }
     diagnostics = {
         **manifest,
+        "bundle_manifest_sha256": release.source_sha256,
         "variant": variant,
         "variant_source_sha256": variant_source_sha256(variant),
         "output_weight_totals": output_weight_totals,

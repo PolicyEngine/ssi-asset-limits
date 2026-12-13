@@ -544,14 +544,24 @@ def check_sensitivity(
     main_metadata: dict,
     run_dir: Path,
 ) -> None:
-    """A sensitivity run must be the published run's population.
+    """Require the published run's bundle and population.
 
     Every person must carry the published weight. A spliced rerun (one with
     a ``candidate``) may differ from the published run only in the
     households it reran.
     """
 
-    for key in ("dataset_sha256", "model_version", "analysis_year"):
+    from . import microcosm_run
+
+    certified = microcosm_run.verified_bundle(main_metadata)
+    if microcosm_run.verified_bundle(metadata) != certified:
+        raise ValueError("sensitivity run used a different certified bundle")
+    for key in (
+        "dataset_sha256",
+        "dataset_build_id",
+        "model_version",
+        "analysis_year",
+    ):
         if metadata["provenance"][key] != main_metadata["provenance"][key]:
             raise ValueError(f"sensitivity run differs in {key}")
     if set(persons["person_id"]) != set(main_persons["person_id"]):
@@ -567,8 +577,27 @@ def check_sensitivity(
         variant["person_weight"], main["person_weight"], rtol=1e-12, atol=0
     ):
         raise ValueError("sensitivity run has different person weights")
-    candidate = metadata["diagnostics"].get("candidate")
-    if candidate is not None:
+    diagnostics = metadata["diagnostics"]
+    candidate = diagnostics.get("candidate")
+    restored = diagnostics.get("variant") == "restore_cps_social_security"
+    if candidate is not None or restored:
+        recorded = diagnostics.get("repaired_chunk")
+        if not isinstance(candidate, dict) or not recorded:
+            raise ValueError("missing repaired chunk or candidate metadata")
+        workers = diagnostics["workers"]
+        expected = set(microcosm_run.SCENARIOS)
+        scenarios = {worker.get("scenario") for worker in workers}
+        if len(workers) != len(expected) or scenarios != expected:
+            raise ValueError("spliced rerun needs one worker per scenario")
+        # Use the same path precedence as _reran_households before reading HDF.
+        repaired = Path(recorded)
+        if not repaired.exists():
+            repaired = run_dir / "chunks" / repaired.name
+        digest = microcosm_run.verify_candidate(
+            repaired, candidate, main_metadata
+        )
+        if any(worker.get("chunk_sha256") != digest for worker in workers):
+            raise ValueError("spliced rerun candidate SHA-256 mismatch")
         # Every column, flags included, may differ only in reran households.
         changed = pd.Series(False, index=main.index)
         for column in shared:

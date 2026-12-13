@@ -9,10 +9,12 @@ from hypothesis import strategies as st
 
 from ssi_asset_limits import admin_checks
 from ssi_asset_limits.comparators import OACT_LETTERS
+from ssi_asset_limits.microcosm_run import sha256_file
 from ssi_asset_limits.publish import (
     SCENARIOS,
     baseline_by_age,
     build_results,
+    check_sensitivity,
     publish,
     scenario_by_age,
     scenario_resource_bins,
@@ -459,6 +461,8 @@ def test_held_out_checks_are_embedded_when_given(tmp_path):
 
 PROVENANCE = {
     "analysis_year": 2026,
+    "bundle_id": "us-6.2.5",
+    "policyengine_version": "6.2.5",
     "dataset_sha256": "abc",
     "dataset_build_id": "build",
     "model_version": "2.2.1",
@@ -472,13 +476,21 @@ def write_run(path, persons, households, variant=None, **overrides):
     path.mkdir()
     persons.to_csv(path / "persons.csv.gz", index=False)
     households.to_csv(path / "households.csv.gz", index=False)
-    diagnostics = {}
+    provenance = {**PROVENANCE, **overrides}
+    diagnostics = {
+        "bundle_manifest_sha256": "a" * 64,
+        "workers": [
+            {
+                "scenario": scenario,
+                "bundle_id": provenance["bundle_id"],
+                "bundle_manifest_sha256": "a" * 64,
+                "code_commit": provenance["code_commit"],
+            }
+            for scenario in KEYS
+        ],
+    }
     if variant is not None:
-        diagnostics = {
-            "variant": variant,
-            "candidate": {"households": 3_566},
-            "variant_source_sha256": "f00d",
-        }
+        diagnostics.update(variant=variant, variant_source_sha256="f00d")
     if variant == "restore_cps_social_security":
         # Every household counts as rerun unless a test says otherwise.
         (path / "chunks").mkdir()
@@ -488,14 +500,88 @@ def write_run(path, persons, households, variant=None, **overrides):
                 pd.DataFrame({"household_id": households["household_id"]}),
             )
         diagnostics["repaired_chunk"] = "elsewhere/chunks/repaired.h5"
-    (path / "run_metadata.json").write_text(
-        json.dumps(
-            {
-                "provenance": {**PROVENANCE, **overrides},
-                "diagnostics": diagnostics,
-            }
-        )
+        set_candidate(diagnostics, path / "chunks" / "repaired.h5", 3_566)
+    metadata = {"provenance": provenance, "diagnostics": diagnostics}
+    (path / "run_metadata.json").write_text(json.dumps(metadata))
+    return metadata
+
+
+def set_candidate(diagnostics, path, households):
+    digest = sha256_file(path)
+    diagnostics["candidate"] = {
+        "households": households,
+        "sha256": digest,
+        "source_sha256": PROVENANCE["dataset_sha256"],
+        "bundle_manifest_sha256": diagnostics["bundle_manifest_sha256"],
+    }
+    for worker in diagnostics["workers"]:
+        worker["chunk_sha256"] = digest
+
+
+@pytest.mark.parametrize("run", ["certified", "restored"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("bundle_id", "us-6.27.1"),
+        ("bundle_id", None),
+        ("bundle_manifest_sha256", "b" * 64),
+    ],
+)
+def test_publisher_refuses_mixed_worker_bundles(tmp_path, run, field, value):
+    persons, households = toy_frames()
+    certified = write_run(tmp_path / "run", persons, households)
+    restored = write_run(
+        tmp_path / "restored",
+        persons,
+        households,
+        "restore_cps_social_security",
     )
+    # All three workers ran the same code on the same candidate.
+    metadata = certified if run == "certified" else restored
+    metadata["diagnostics"]["workers"][1][field] = value
+    with pytest.raises(ValueError, match="bundle"):
+        check_sensitivity(
+            persons, restored, persons, certified, tmp_path / "restored"
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("file", "SHA-256"),
+        ("candidate", "SHA-256"),
+        ("source_sha256", "source"),
+        ("bundle_manifest_sha256", "bundle"),
+        ("worker", "SHA-256"),
+        ("duplicate", "scenario"),
+        ("missing", "scenario"),
+    ],
+)
+def test_publisher_requires_workers_for_the_same_candidate(
+    tmp_path, change, message
+):
+    persons, households = toy_frames()
+    certified = write_run(tmp_path / "run", persons, households)
+    path = tmp_path / "restored"
+    restored = write_run(
+        path, persons, households, "restore_cps_social_security"
+    )
+    diagnostics = restored["diagnostics"]
+    workers = diagnostics["workers"]
+    if change == "file":
+        (path / "chunks" / "repaired.h5").write_bytes(b"changed")
+    elif change == "candidate":
+        del diagnostics["candidate"]["sha256"]
+    elif change in ("source_sha256", "bundle_manifest_sha256"):
+        diagnostics["candidate"][change] = "d" * 64
+    elif change == "worker":
+        workers[1]["chunk_sha256"] = "0" * 64
+    elif change == "duplicate":
+        workers[1]["scenario"] = workers[0]["scenario"]
+    else:
+        workers.pop()
+    with pytest.raises(ValueError, match=message):
+        check_sensitivity(persons, restored, persons, certified, path)
 
 
 def test_sensitivity_runs_are_summarised_beside_the_estimate(tmp_path):
@@ -554,6 +640,10 @@ def test_sensitivity_runs_are_summarised_beside_the_estimate(tmp_path):
     [
         ({"dataset_sha256": "other"}, "dataset_sha256"),
         ({"model_version": "2.38.1"}, "model_version"),
+        (
+            {"bundle_id": "us-6.27.1", "policyengine_version": "6.27.1"},
+            "different certified bundle",
+        ),
         ("people", "different people"),
         ("weights", "different person weights"),
         ("swapped", "different person weights"),
@@ -639,7 +729,7 @@ def test_a_spliced_rerun_may_not_change_flags_or_other_households(tmp_path):
         )
         path = tmp_path / name / "run_metadata.json"
         metadata = json.loads(path.read_text())
-        metadata["diagnostics"]["candidate"]["households"] = 1
+        set_candidate(metadata["diagnostics"], repaired, 1)
         metadata["diagnostics"]["repaired_chunk"] = str(repaired)
         (tmp_path / name / "chunks" / "repaired.h5").unlink()
         path.write_text(json.dumps(metadata))
