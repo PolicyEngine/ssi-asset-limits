@@ -1,0 +1,108 @@
+{
+  "age_bands": [
+    {
+      "age_band": "under_18",
+      "anchor_excess": 0.0,
+      "assignment_prior": 0.4818053354769804,
+      "candidate_capacity": 207686.23803125852,
+      "candidate_source_identity_count": 132,
+      "label": "Under 18",
+      "max_source_candidate_weight": 5728.607910158166,
+      "prior_basis_candidate_capacity": 190457.8236382409,
+      "prior_basis_reporter_candidate_floor": 91763.59561223822,
+      "prior_recomputed_from_current_weights": 0.6413494931918449,
+      "reporter_candidate_floor": 133199.4635042685,
+      "reporter_source_identity_count": 131,
+      "saturated": true,
+      "selected_recipient_weight": 195861.83477965818,
+      "signed_target_error": -806060.1652203419,
+      "source_identity_count": 100423,
+      "target": 1001922.0,
+      "target_shortfall": 806060.1652203419
+    },
+    {
+      "age_band": "18_64",
+      "anchor_excess": 0.0,
+      "assignment_prior": 0.38465173659130925,
+      "candidate_capacity": 5677558.36599121,
+      "candidate_source_identity_count": 5090,
+      "label": "Ages 18\u201364",
+      "max_source_candidate_weight": 15333.138195503761,
+      "prior_basis_candidate_capacity": 5790900.610735495,
+      "prior_basis_reporter_candidate_floor": 2727397.026126418,
+      "prior_recomputed_from_current_weights": 0.14759279279659693,
+      "reporter_candidate_floor": 3598998.5520683504,
+      "reporter_source_identity_count": 4675,
+      "saturated": false,
+      "selected_recipient_weight": 4748356.594630359,
+      "signed_target_error": 842577.5946303587,
+      "source_identity_count": 243650,
+      "target": 3905779.0,
+      "target_shortfall": 0.0
+    },
+    {
+      "age_band": "65_plus",
+      "anchor_excess": 0.0,
+      "assignment_prior": 0.4333782262921871,
+      "candidate_capacity": 3769290.166820743,
+      "candidate_source_identity_count": 7675,
+      "label": "Ages 65+",
+      "max_source_candidate_weight": 9307.736220765593,
+      "prior_basis_candidate_capacity": 4774289.123654057,
+      "prior_basis_reporter_candidate_floor": 552518.5623137787,
+      "prior_recomputed_from_current_weights": 0.5491686626801577,
+      "reporter_candidate_floor": 692422.9395618022,
+      "reporter_source_identity_count": 2084,
+      "saturated": false,
+      "selected_recipient_weight": 2384997.3814753424,
+      "signed_target_error": 2855.3814753424376,
+      "source_identity_count": 77046,
+      "target": 2382142.0,
+      "target_shortfall": 0.0
+    }
+  ],
+  "anchor": "SSI_VAL",
+  "anchor_channel": "asec",
+  "bernoulli_law_violation_count": 0,
+  "candidate_definition": "uncapped_ssi > 0 at 2024-12",
+  "channel_diagnostics": {
+    "asec": {
+      "rows": 421119,
+      "unique_count": 2,
+      "weighted_true_share": 0.43744125176935844
+    },
+    "puf_tax_detail": {
+      "rows": 463869,
+      "unique_count": 2,
+      "weighted_true_share": 0.42452468149977574
+    }
+  },
+  "classification": "release_diagnostics",
+  "issues": [
+    "PolicyEngine/microcosm#312"
+  ],
+  "measurement_phase": "release_final",
+  "missing_or_invalid_count": 0,
+  "prior_weight_basis": {
+    "kind": "release_artifact",
+    "source_schema_version": 3,
+    "source_sha256": "25fe8af50a99d717f3408b2de7f0849d2307d4f05b1a7d55d2703999002fff0a"
+  },
+  "reporter_anchor_lost_count": 0,
+  "schema_version": 4,
+  "selected_recipient_weight_total": 7329215.8108853595,
+  "source_identity_count": 421119,
+  "source_identity_mismatch_count": 0,
+  "target_measure": "Total with\u2014Federal payment",
+  "target_period": "2024-12",
+  "target_shortfall_total": 806060.1652203419,
+  "target_source": "https://www.ssa.gov/policy/docs/statcomps/ssi_monthly/2024-12/table01.html",
+  "target_table": "ssa_ssi_federal_payment_recipients_by_age",
+  "target_total": 7289843.0,
+  "unique_count": 2,
+  "variable": "takes_up_ssi_if_eligible",
+  "weighted_flag_true_count": 146337915.40282613,
+  "weighted_flag_true_share": 0.4302489315173693,
+  "weighted_flag_universe": 340123832.23528916,
+  "weights_basis": "current_frame_resolved_person_weights"
+}

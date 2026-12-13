@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .admin_checks import CODE_STATE_FILE, FINGERPRINT_FILE, run_fingerprint
+from .admin_checks import CODE_STATE_FILE, verify_run_fingerprint
 from .calculators import CBPP_AGE_GROUPS, RESOURCE_BINS
 from .comparators import (
     CBPP_CITATION,
@@ -467,11 +467,7 @@ def held_out_checks(checks_dir: Path, run_dir: Path) -> dict:
     Refuses tables whose recorded run outputs differ from ``run_dir``'s.
     """
 
-    recorded = json.loads((checks_dir / FINGERPRINT_FILE).read_text())
-    if recorded != run_fingerprint(run_dir):
-        raise ValueError(
-            f"{checks_dir} was computed from a different run than {run_dir}"
-        )
+    verify_run_fingerprint(checks_dir, run_dir)
     return {
         name: pd.read_csv(checks_dir / f"{name}.csv")[columns].to_dict(
             orient="records"

@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -378,46 +379,59 @@ def test_finished_worker_is_recognised_only_for_the_same_chunk(tmp_path):
     chunk.write_bytes(b"first batch")
     destination = tmp_path / "workers" / "chunk_0000" / "baseline"
     destination.mkdir(parents=True)
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", "us-next"
+    )
     for name in ("persons", "households", "persons_diagnostics"):
         (destination / f"{name}.csv.gz").write_bytes(b"")
     (destination / "receipt.json").write_text(
         json.dumps(
             {
+                "bundle_id": "us-next",
                 "scenario": "baseline",
                 "chunk_sha256": microcosm_run.sha256_file(chunk),
             }
         )
     )
-    assert microcosm_run._finished(destination, chunk, "baseline")
-    assert not microcosm_run._finished(destination, chunk, "no_limit")
+    assert microcosm_run._finished(destination, chunk, "baseline", "us-next")
+    assert not microcosm_run._finished(
+        destination, chunk, "no_limit", "us-next"
+    )
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", "us-other"
+    )
     chunk.write_bytes(b"a different batch")
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", "us-next"
+    )
     chunk.write_bytes(b"first batch")
     (destination / "persons.csv.gz").unlink()
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", "us-next"
+    )
 
 
 def test_prepared_requires_the_certified_source_and_chunk_size(tmp_path):
     from ssi_asset_limits import microcosm_run
 
+    digest = "c" * 64
     manifest_path = tmp_path / "chunk_manifest.json"
-    assert not microcosm_run._prepared(manifest_path, 8_000)
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
     chunk = tmp_path / "chunk_0000.h5"
     chunk.write_bytes(b"x")
     manifest = {
-        "source_sha256": microcosm_run.DATASET_SHA256,
+        "source_sha256": digest,
         "chunk_size": 8_000,
         "chunk_paths": [str(chunk)],
     }
     manifest_path.write_text(json.dumps(manifest))
-    assert microcosm_run._prepared(manifest_path, 8_000)
-    assert not microcosm_run._prepared(manifest_path, 4_000)
+    assert microcosm_run._prepared(manifest_path, 8_000, digest)
+    assert not microcosm_run._prepared(manifest_path, 4_000, digest)
     manifest_path.write_text(json.dumps({**manifest, "source_sha256": "0"}))
-    assert not microcosm_run._prepared(manifest_path, 8_000)
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
     manifest_path.write_text(json.dumps(manifest))
     chunk.unlink()
-    assert not microcosm_run._prepared(manifest_path, 8_000)
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
 
 
 def test_variant_workers_are_not_mistaken_for_certified_ones(tmp_path):
@@ -430,32 +444,35 @@ def test_variant_workers_are_not_mistaken_for_certified_ones(tmp_path):
     for name in ("persons", "households", "persons_diagnostics"):
         (destination / f"{name}.csv.gz").write_bytes(b"")
     receipt = {
+        "bundle_id": "us-next",
         "scenario": "baseline",
         "chunk_sha256": microcosm_run.sha256_file(chunk),
     }
     (destination / "receipt.json").write_text(json.dumps(receipt))
-    assert microcosm_run._finished(destination, chunk, "baseline")
+    assert microcosm_run._finished(destination, chunk, "baseline", "us-next")
     assert not microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", "us-next", "resource_deeming"
     )
     receipt["variant"] = "resource_deeming"
     (destination / "receipt.json").write_text(json.dumps(receipt))
     # A variant receipt must also name the reform source it ran.
     assert not microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", "us-next", "resource_deeming"
     )
     receipt["variant_source_sha256"] = microcosm_run.variant_source_sha256(
         "resource_deeming"
     )
     (destination / "receipt.json").write_text(json.dumps(receipt))
     assert microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", "us-next", "resource_deeming"
     )
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", "us-next"
+    )
     receipt["variant_source_sha256"] = "0" * 64
     (destination / "receipt.json").write_text(json.dumps(receipt))
     assert not microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", "us-next", "resource_deeming"
     )
 
 
@@ -479,3 +496,125 @@ def test_unknown_variant_is_refused_before_anything_runs(tmp_path):
 
     with pytest.raises(ValueError, match="unknown variant"):
         microcosm_run.run(tmp_path, 8_000, None, "not_a_variant")
+
+
+@pytest.fixture
+def us_bundle(monkeypatch):
+    """A future certified release, distinct from the published pins."""
+    from ssi_asset_limits import microcosm_run
+
+    release = SimpleNamespace(
+        bundle_id="us-next",
+        policyengine_version="7.0.0",
+        model_package=SimpleNamespace(name="policyengine-us", version="3.0.0"),
+        certification=SimpleNamespace(
+            certified_for_model_version="3.0.0", data_build_id="new-build"
+        ),
+        default_dataset="new_default",
+        datasets={
+            "new_default": SimpleNamespace(
+                path="frames/new.h5", sha256="c" * 64
+            )
+        },
+        certified_data_artifact=SimpleNamespace(
+            dataset="new_default", build_id="new-build", sha256="c" * 64
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "policyengine.provenance.manifest",
+        SimpleNamespace(get_release_manifest={"us": release}.__getitem__),
+    )
+    versions = {"policyengine": "7.0.0", "policyengine-us": "3.0.0"}
+    monkeypatch.setattr(
+        microcosm_run.importlib.metadata, "version", versions.__getitem__
+    )
+    return release
+
+
+def test_provenance_follows_the_installed_bundle(us_bundle):
+    from ssi_asset_limits.microcosm_run import certified_provenance
+
+    actual = certified_provenance()
+    assert set(actual) == PROVENANCE_FIELDS
+    assert actual["policyengine_version"] == "7.0.0"
+    assert actual["bundle_id"] == "us-next"
+    assert actual["model_package"] == "policyengine-us"
+    assert actual["model_version"] == "3.0.0"
+    assert actual["dataset"] == "new_default"
+    assert actual["dataset_build_id"] == "new-build"
+    assert actual["dataset_sha256"] == "c" * 64
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("policyengine_version", "6.2.5"),
+        ("model_package.version", "2.2.1"),
+        ("certification.certified_for_model_version", "2.2.1"),
+        ("certification.data_build_id", "other-build"),
+        ("certified_data_artifact", None),
+        ("certified_data_artifact.build_id", None),
+        ("certified_data_artifact.dataset", "other"),
+        ("certified_data_artifact.sha256", "a" * 64),
+        ("datasets", {"new_default": SimpleNamespace(sha256=None)}),
+    ],
+)
+def test_refuse_a_mismatched_or_incomplete_bundle(us_bundle, field, value):
+    from ssi_asset_limits.microcosm_run import certified_provenance
+
+    parent, _, name = field.rpartition(".")
+    setattr(getattr(us_bundle, parent) if parent else us_bundle, name, value)
+    with pytest.raises(ValueError, match="bundle|certified"):
+        certified_provenance()
+
+
+def test_prepare_uses_the_default_dataset_name_and_digest(
+    tmp_path, us_bundle, monkeypatch
+):
+    from ssi_asset_limits import microcosm_chunks, microcosm_run
+
+    cached = tmp_path / "cached.h5"
+    cached.write_bytes(b"tiny fixture")
+    digest = microcosm_run.sha256_file(cached)
+    us_bundle.datasets["new_default"].sha256 = digest
+    us_bundle.certified_data_artifact.sha256 = digest
+
+    def materialize(country, data_dir):
+        assert country == "us"
+        assert (data_dir / "new.h5").read_bytes() == b"tiny fixture"
+        return SimpleNamespace(path=data_dir / "new.h5", source_uri="fixture")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "policyengine.provenance.dataset_materialization",
+        SimpleNamespace(materialize_dataset=materialize),
+    )
+    monkeypatch.setattr(
+        microcosm_chunks, "split_household_dataset", lambda *args: {}
+    )
+    microcosm_run.prepare(tmp_path, 1, cached)
+    manifest = json.loads((tmp_path / "chunk_manifest.json").read_text())
+    assert manifest["source_sha256"] == digest
+    cached.write_bytes(b"wrong default")
+    with pytest.raises(ValueError, match="cached dataset sha256"):
+        microcosm_run.prepare(tmp_path, 1, cached)
+
+
+def test_resource_deeming_refused_only_when_native(monkeypatch, tmp_path):
+    from ssi_asset_limits import microcosm_run
+
+    engine = SimpleNamespace(variables={})
+    monkeypatch.setitem(
+        sys.modules, "policyengine_us.system", SimpleNamespace(system=engine)
+    )
+    microcosm_run._check_variant("resource_deeming")
+    engine.variables["ssi_resources_deemed_from_ineligible_parent"] = object()
+    microcosm_run._check_variant(None)
+    with pytest.raises(
+        ValueError, match="deeming is native.*without --variant"
+    ):
+        microcosm_run.run(tmp_path, 8_000, None, "resource_deeming")
+    with pytest.raises(ValueError, match="deeming is native"):
+        microcosm_run._variant_reform("resource_deeming")
+    assert not list(tmp_path.iterdir())

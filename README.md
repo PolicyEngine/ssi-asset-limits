@@ -31,11 +31,18 @@ uv run ssi-asset-limits-publish $RUN/certified --out-dir public/data \
   --sensitivity $RUN/ss-restored --sensitivity $RUN/resource-deeming
 ```
 
-`ssi-asset-limits-run` uses the certified PolicyEngine bundle pinned in
-`pyproject.toml` (policyengine.py, policyengine-us and the Microcosm dataset
-it certifies), runs current law and both reforms for 2026, and writes person
-and household tables plus `run_metadata.json`. It runs the population in
-household batches, one process per batch. Every unit PolicyEngine computes
+`pyproject.toml` pins policyengine.py 6.2.5 to reproduce the published run.
+`ssi-asset-limits-run` reads the installed bundle's US manifest. It checks
+the installed versions, verifies the default dataset's SHA-256 and records
+the versions and build ID in `run_metadata.json`. To use a newer certified
+bundle, install it in a separate environment and run the commands there
+without `uv run`, which would restore the pin. If the model already deems
+parental resources, omit the `resource_deeming` run and its `--sensitivity`
+argument. The runner refuses to apply the backport twice.
+
+The runner writes person and household tables for current law and both
+reforms in 2026. It runs households in batches, one process per batch.
+Every unit PolicyEngine computes
 (marital unit, tax unit, SPM unit, family) sits inside one household, and no
 published output depends on other households under the run's settings, which
 leave health benefits out of household income; so batching gives the same
@@ -52,6 +59,35 @@ or a spliced rerun that changes more households than it reran.
 
 `ssi-asset-limits-publish` turns the run into the app's data; every figure is
 a weighted sum over that run, with nothing scaled from other runs.
+
+### Check a new estimate before sharing it
+
+Activate the environment where you installed this package. Before a rerun,
+preview the three checks available in a Microcosm release. Point the command
+at the directory containing the take-up, Social Security and population
+structure JSON files.
+
+```bash
+ssi-asset-limits-gate --release-holdouts "$RELEASE_DIR"
+```
+
+The preview shows how each measure differs from the gate. It cannot approve
+a run. After the rerun and admin checks, use the certified population H5
+and the independent review file.
+
+```bash
+ssi-asset-limits-gate "$RUN/certified" --checks-dir "$RUN/admin-checks" \
+  --frame "$FRAME_H5" --review "$REVIEW_FILE" --out-dir "$RUN/gate"
+```
+
+The gate verifies the checks against the run. It compares the frame with
+the dataset hash in the run metadata and writes `gate.json` and `gate.md`.
+All six items must pass for an exit code of zero. Numeric limits include
+equality. The first review line must start with `VERDICT: APPROVE`
+or `VERDICT: SHIP`. Missing inputs give an unknown result and block approval.
+To inspect the committed tables without the original person files or
+chunks, use `ssi-asset-limits-gate --archived-checks results/admin-checks`.
+That report is unverified and always exits with a failure.
 
 ### Current certified bundle
 

@@ -116,6 +116,15 @@ def run_fingerprint(run_dir: Path) -> dict[str, str]:
     return fingerprint
 
 
+def verify_run_fingerprint(checks_dir: Path, run_dir: Path) -> None:
+    """Refuse checks computed from different person tables or chunks."""
+    recorded = json.loads((checks_dir / FINGERPRINT_FILE).read_text())
+    if recorded != run_fingerprint(run_dir):
+        raise ValueError(
+            f"{checks_dir} was computed from a different run than {run_dir}"
+        )
+
+
 def _band(age: pd.Series, lower, upper) -> pd.Series:
     mask = pd.Series(True, index=age.index)
     if lower is not None:

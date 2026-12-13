@@ -21,6 +21,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import resource
 import shutil
 import subprocess
@@ -49,9 +50,6 @@ VARIANTS = {
 # worker's measured peak may not pass.
 WORKER_MEM_GIB = 18
 ADMISSION_RETRIES = 5
-DATASET_SHA256 = (
-    "6496cc4393d4d3c6574f76eca231de5898c803b9067645591fd5c4d3e65aee84"
-)
 PROVENANCE_FIELDS = {
     "analysis_year",
     "policyengine_version",
@@ -194,33 +192,61 @@ def write_run_metadata(
     return destination
 
 
-def certified_provenance() -> dict:
+def _certified_release():
+    """Require the installed runtime and the bundled US default to agree."""
     from policyengine.provenance.manifest import get_release_manifest
 
     release = get_release_manifest("us")
-    artifact = release.certified_data_artifact
+    runtime = importlib.metadata.version("policyengine")
+    model = importlib.metadata.version("policyengine-us")
+    if not release.bundle_id or release.policyengine_version != runtime:
+        raise ValueError(
+            f"Installed policyengine {runtime} does not match the US bundle "
+            f"for policyengine {release.policyengine_version}"
+        )
+    certification = release.certification
     if (
-        importlib.metadata.version("policyengine") != "6.2.5"
-        or importlib.metadata.version("policyengine-us") != "2.2.1"
-        or release.bundle_id != "us-6.2.5"
-        or release.default_dataset != "populace_us_2024"
-        or artifact is None
-        or artifact.build_id != "populace-us-2024-spm-20260915"
-        or release.datasets[release.default_dataset].sha256 != DATASET_SHA256
+        release.model_package.name != "policyengine-us"
+        or release.model_package.version != model
+        or certification is None
+        or certification.certified_for_model_version != model
     ):
-        raise ValueError("This runner requires the certified US 6.2.5 stack")
+        raise ValueError(
+            f"Installed policyengine-us {model} does not match the "
+            f"certified model for {release.bundle_id}"
+        )
+    artifact = release.certified_data_artifact
+    dataset = release.datasets.get(release.default_dataset)
+    if (
+        artifact is None
+        or artifact.dataset != release.default_dataset
+        or not artifact.build_id
+        or certification.data_build_id not in (None, artifact.build_id)
+        or dataset is None
+        or not re.fullmatch(r"[0-9a-f]{64}", dataset.sha256 or "")
+        or artifact.sha256 not in (None, dataset.sha256)
+    ):
+        raise ValueError(
+            f"{release.bundle_id} lacks a consistent certified default "
+            "dataset, build ID and SHA-256"
+        )
+    return release
+
+
+def certified_provenance() -> dict:
+    release = _certified_release()
     commit = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True
     ).strip()
     return {
         "analysis_year": YEAR,
-        "policyengine_version": "6.2.5",
+        "policyengine_version": release.policyengine_version,
         "bundle_id": release.bundle_id,
-        "model_package": "policyengine-us",
-        "model_version": "2.2.1",
+        "model_package": release.model_package.name,
+        "model_version": release.model_package.version,
         "dataset": release.default_dataset,
-        "dataset_build_id": artifact.build_id,
-        "dataset_sha256": DATASET_SHA256,
+        "dataset_build_id": release.certified_data_artifact.build_id,
+        "dataset_sha256": release.datasets[release.default_dataset].sha256,
         "generated_at": datetime.now(UTC).isoformat(),
         "code_commit": commit,
         "method_note": (
@@ -243,20 +269,22 @@ def prepare(
     from .microcosm_chunks import split_household_dataset
 
     started = time.monotonic()
+    release = _certified_release()
+    dataset = release.datasets[release.default_dataset]
     data_dir = out_dir / "chunks" / "source"
     data_dir.mkdir(parents=True, exist_ok=True)
     # Preseeding a verified local copy only avoids a redundant download;
     # the exact bundled materializer still selects and verifies the default.
     if cached_dataset is not None:
-        if sha256_file(cached_dataset) != DATASET_SHA256:
+        if sha256_file(cached_dataset) != dataset.sha256:
             raise ValueError(
                 "cached dataset sha256 does not match certification"
             )
-        destination = data_dir / "populace_us_2024.h5"
+        destination = data_dir / Path(dataset.path).name
         if not destination.exists():
             shutil.copyfile(cached_dataset, destination)
     source = materialize_dataset("us", data_dir=data_dir)
-    if sha256_file(Path(source.path)) != DATASET_SHA256:
+    if sha256_file(Path(source.path)) != dataset.sha256:
         raise ValueError("materialized dataset sha256 mismatch")
     manifest = split_household_dataset(
         Path(source.path), out_dir / "chunks" / "population", chunk_size
@@ -264,7 +292,7 @@ def prepare(
     manifest.update(
         {
             "source_uri": source.source_uri,
-            "source_sha256": DATASET_SHA256,
+            "source_sha256": dataset.sha256,
             "preparation_peak_rss_gib": peak_rss_gib(),
             "preparation_wall_seconds": time.monotonic() - started,
         }
@@ -294,9 +322,23 @@ def _calculate(simulation, name: str, entity: str, kind="amount"):
     return np.sum(arrays, axis=0) if len(arrays) > 1 else arrays[0]
 
 
+def _check_variant(variant: str | None) -> None:
+    if variant is not None and variant not in VARIANTS:
+        raise ValueError(f"unknown variant {variant!r}")
+    if variant == "resource_deeming":
+        from policyengine_us.system import system
+
+        if "ssi_resources_deemed_from_ineligible_parent" in system.variables:
+            raise ValueError(
+                "SSI resource deeming is native in this policyengine-us. "
+                "Run without --variant resource_deeming."
+            )
+
+
 def _variant_reform(variant: str):
     import importlib
 
+    _check_variant(variant)
     module, name, _ = VARIANTS[variant]
     return getattr(importlib.import_module(module), name)
 
@@ -345,6 +387,7 @@ def run_worker(
     from .reform import create_asset_limit_reform
 
     started = time.monotonic()
+    release = _certified_release()
     reforms = []
     if variant is not None:
         # The structural change goes first so the limit reform's parameters
@@ -420,6 +463,7 @@ def run_worker(
     ):
         frame.to_csv(destination / f"{filename}.csv.gz", index=False)
     receipt = {
+        "bundle_id": release.bundle_id,
         "chunk": str(chunk),
         "chunk_sha256": sha256_file(chunk),
         "scenario": scenario,
@@ -525,28 +569,35 @@ def _run_in_group(command: list[str]) -> int:
         raise
 
 
-def _prepared(manifest_path: Path, chunk_size: int) -> bool:
+def _prepared(
+    manifest_path: Path, chunk_size: int, dataset_sha256: str
+) -> bool:
     """True when an interrupted run already split the certified dataset."""
     if not manifest_path.exists():
         return False
     manifest = json.loads(manifest_path.read_text())
     return (
-        manifest.get("source_sha256") == DATASET_SHA256
+        manifest.get("source_sha256") == dataset_sha256
         and manifest.get("chunk_size") == chunk_size
         and all(Path(path).exists() for path in manifest["chunk_paths"])
     )
 
 
 def _finished(
-    destination: Path, chunk: Path, scenario: str, variant: str | None = None
+    destination: Path,
+    chunk: Path,
+    scenario: str,
+    bundle_id: str,
+    variant: str | None = None,
 ) -> bool:
-    """True when this worker already wrote its tables for this exact chunk."""
+    """A new engine can certify identical data. Check both bundle and chunk."""
     receipt_path = destination / "receipt.json"
     if not receipt_path.exists():
         return False
     receipt = json.loads(receipt_path.read_text())
     return (
-        receipt.get("scenario") == scenario
+        receipt.get("bundle_id") == bundle_id
+        and receipt.get("scenario") == scenario
         and receipt.get("variant") == variant
         and receipt.get("variant_source_sha256")
         == variant_source_sha256(variant)
@@ -566,8 +617,7 @@ def run(
 ) -> None:
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    if variant is not None and variant not in VARIANTS:
-        raise ValueError(f"unknown variant {variant!r}")
+    _check_variant(variant)
     started = time.monotonic()
     provenance = certified_provenance()
     if variant is not None:
@@ -585,12 +635,14 @@ def run(
         )
     )
     manifest_path = out_dir / "chunk_manifest.json"
-    if not _prepared(manifest_path, chunk_size):
+    if not _prepared(manifest_path, chunk_size, provenance["dataset_sha256"]):
         prep_args = ["_prepare", "--out-dir", str(out_dir)]
         if cached_dataset:
             prep_args += ["--cached-dataset", str(cached_dataset)]
         _admitted([*prep_args, "--chunk-size", str(chunk_size)])
     manifest = json.loads(manifest_path.read_text())
+    if manifest["source_sha256"] != provenance["dataset_sha256"]:
+        raise ValueError("Prepared dataset differs from the certified bundle")
     receipts = []
     for index, chunk in enumerate(manifest["chunk_paths"]):
         for scenario in SCENARIOS:
@@ -599,7 +651,13 @@ def run(
                 f"chunk {index + 1}/{manifest['chunk_count']} {scenario}",
                 flush=True,
             )
-            if not _finished(destination, Path(chunk), scenario, variant):
+            if not _finished(
+                destination,
+                Path(chunk),
+                scenario,
+                provenance["bundle_id"],
+                variant,
+            ):
                 worker_args = [
                     "_worker",
                     "--chunk",
@@ -613,6 +671,8 @@ def run(
                     worker_args += ["--variant", variant]
                 _admitted(worker_args)
             receipt = json.loads((destination / "receipt.json").read_text())
+            if receipt["bundle_id"] != provenance["bundle_id"]:
+                raise ValueError("Worker used a different certified bundle")
             receipts.append(receipt)
             if receipt["peak_rss_gib"] > WORKER_MEM_GIB:
                 raise RuntimeError(
