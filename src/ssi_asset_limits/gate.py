@@ -2,8 +2,9 @@
 
 The gate passes iff all six items pass. A missing measurement is unknown
 and any unknown closes the gate. Moving a measurement toward its benchmark
-can never change a pass to a failure. Both ends of every numeric interval
-are inclusive, including exactly 2% for G2 and exactly 5% for G5.
+can never change a pass to a failure. G1, G3 and G4 ask for a measure
+within a distance of its benchmark, and both ends are inclusive. G2 and G5
+ask for fewer than 2% and 5%, so exactly 2% and 5% fail.
 
 Release diagnostics are a preview only. Archived checks without the original
 run can be inspected separately, but cannot establish a passing gate.
@@ -85,7 +86,9 @@ def _number(value, maximum=math.inf) -> float | None:
     return None
 
 
-def _status(measured, benchmark, tolerance, *, relative=False) -> str:
+def _status(
+    measured, benchmark, tolerance, *, relative=False, inclusive=True
+) -> str:
     if measured is None or benchmark is None:
         return "unknown"
     # Compare decimal inputs at the stated bounds without rounding the data.
@@ -95,7 +98,9 @@ def _status(measured, benchmark, tolerance, *, relative=False) -> str:
         if target <= 0:
             return "unknown"
         limit *= target / 100
-    return "pass" if abs(Decimal(str(measured)) - target) <= limit else "fail"
+    distance = abs(Decimal(str(measured)) - target)
+    inside = distance <= limit if inclusive else distance < limit
+    return "pass" if inside else "fail"
 
 
 def _counts(measured: dict, benchmark: dict, source: str) -> dict:
@@ -122,9 +127,9 @@ def _counts(measured: dict, benchmark: dict, source: str) -> dict:
     }
 
 
-def _share(measured, benchmark, tolerance, source) -> dict:
+def _share(measured, benchmark, tolerance, source, inclusive=True) -> dict:
     return {
-        "status": _status(measured, benchmark, tolerance),
+        "status": _status(measured, benchmark, tolerance, inclusive=inclusive),
         "unit": "percent",
         "measured": measured,
         "benchmark": benchmark,
@@ -247,6 +252,7 @@ def _items(checks: Path | None, frame: Path | None, review: Path | None):
             0,
             ERASED_LIMIT_PCT,
             ERASED_TABLE,
+            inclusive=False,
         ),
         "G3": _share(
             overlap if counts["65+"] else None,
@@ -265,6 +271,7 @@ def _items(checks: Path | None, frame: Path | None, review: Path | None):
             0,
             REPORTING_LIMIT_PCT,
             REPORTING_TABLE,
+            inclusive=False,
         ),
         "G6": _review(review),
     }
@@ -442,7 +449,7 @@ def markdown(report: dict) -> str:
         if key == "G1":
             limit = f"±{limit}% per age group"
         elif key in ("G2", "G5"):
-            limit = f"≤{limit}%"
+            limit = f"<{limit}%"
         elif "threshold_unit" in item:
             limit = f"±{limit} {item['threshold_unit']}"
         lines.append(

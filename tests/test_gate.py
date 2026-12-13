@@ -33,12 +33,13 @@ def test_gate_requires_all_six_passes(statuses, key):
     assert not gate.gate_passes(items)
 
 
+# (benchmark, limit, relative, inclusive) for G1 (both bands), G2-G5.
 RULES = [
-    *((target, 5, True) for target in gate.COUNTS.values()),
-    (0, 2, False),
-    (57.13, 10, False),
-    (56.1, 5, False),
-    (0, 5, False),
+    *((target, 5, True, True) for target in gate.COUNTS.values()),
+    (0, 2, False, False),
+    (57.13, 10, False, True),
+    (56.1, 5, False, True),
+    (0, 5, False, False),
 ]
 
 
@@ -47,15 +48,38 @@ RULES = [
     st.sampled_from([-1, 1]),
     st.integers(1, 100000),
 )
-def test_inclusive_bounds_and_just_outside(rule, side, millionths):
-    benchmark, limit, relative = rule
+def test_bounds_at_and_beside_the_edge(rule, side, millionths):
+    benchmark, limit, relative, inclusive = rule
     target = Decimal(str(benchmark))
     radius = target * limit / 100 if relative else Decimal(limit)
     direction = side if target else 1
     edge = target + direction * radius
-    outside = edge + direction * Decimal(millionths) / 1_000_000
-    assert gate._status(edge, benchmark, limit, relative=relative) == "pass"
-    assert gate._status(outside, benchmark, limit, relative=relative) == "fail"
+    step = direction * Decimal(millionths) / 1_000_000
+    kwargs = {"relative": relative, "inclusive": inclusive}
+    at_edge = gate._status(edge, benchmark, limit, **kwargs)
+    assert at_edge == ("pass" if inclusive else "fail")
+    assert gate._status(edge + step, benchmark, limit, **kwargs) == "fail"
+    assert gate._status(edge - step, benchmark, limit, **kwargs) == "pass"
+
+
+@pytest.mark.parametrize(
+    ("key", "table", "band", "column", "limit"),
+    [
+        ("G2", gate.ERASED_TABLE, "65 or older", "new_recipients", 2),
+        ("G5", gate.REPORTING_TABLE, "18-64", "recipients", 5),
+    ],
+)
+def test_fewer_than_means_the_limit_itself_fails(
+    inputs, key, table, band, column, limit
+):
+    _, checks, _, _ = inputs
+    (checks / table).write_text(
+        f"age_band,scenario,share_pct,{column}\n"
+        f"{band},ten_twenty,{limit},100\n"
+    )
+    report = gate.evaluate_gate(*inputs)
+    assert report["items"][key]["status"] == "fail"
+    assert f"<{limit}%" in gate.markdown(report)
 
 
 @given(
@@ -64,16 +88,15 @@ def test_inclusive_bounds_and_just_outside(rule, side, millionths):
     st.integers(0, 1000),
 )
 def test_moving_toward_benchmark_cannot_lose_a_pass(rule, offset, fraction):
-    benchmark, limit, relative = rule
+    benchmark, limit, relative, inclusive = rule
+    kwargs = {"relative": relative, "inclusive": inclusive}
     target = Decimal(str(benchmark))
     radius = target * limit / 100 if relative else Decimal(limit)
     delta = radius * (offset if target else abs(offset)) / 1000
     far = target + delta
     near = target + delta * fraction / 1000
-    if gate._status(far, benchmark, limit, relative=relative) == "pass":
-        assert (
-            gate._status(near, benchmark, limit, relative=relative) == "pass"
-        )
+    if gate._status(far, benchmark, limit, **kwargs) == "pass":
+        assert gate._status(near, benchmark, limit, **kwargs) == "pass"
 
 
 def write_frame(path, storage="table", foreign_key="person_household_id"):
@@ -142,11 +165,11 @@ def inputs(tmp_path, frame_path):
     )
     (checks / gate.ERASED_TABLE).write_text(
         "age_band,scenario,share_pct,new_recipients\n"
-        "65 or older,no_limit,90,100\n65 or older,ten_twenty,2,100\n"
+        "65 or older,no_limit,90,100\n65 or older,ten_twenty,1.99,100\n"
     )
     (checks / gate.REPORTING_TABLE).write_text(
         "age_band,scenario,share_pct,recipients\n"
-        "65 or older,ten_twenty,90,100\n18-64,ten_twenty,5,100\n"
+        "65 or older,ten_twenty,90,100\n18-64,ten_twenty,4.99,100\n"
     )
     review = tmp_path / "review.md"
     review.write_text("VERDICT: APPROVE with notes\n")

@@ -82,9 +82,10 @@ ssi-asset-limits-gate "$RUN/certified" --checks-dir "$RUN/admin-checks" \
 
 The gate verifies the checks against the run. It compares the frame with
 the dataset hash in the run metadata and writes `gate.json` and `gate.md`.
-All six items must pass for an exit code of zero. Numeric limits include
-equality. The first review line must start with `VERDICT: APPROVE`
-or `VERDICT: SHIP`. Missing inputs give an unknown result and block approval.
+All six items must pass for an exit code of zero. G1, G3 and G4 pass at
+exactly their limits; G2 and G5 need fewer than 2% and 5%. The first
+review line must start with `VERDICT: APPROVE` or `VERDICT: SHIP`. Missing
+inputs give an unknown result and block approval.
 To inspect the committed tables without the original person files or
 chunks, use `ssi-asset-limits-gate --archived-checks results/admin-checks`.
 That report is unverified and always exits with a failure.
