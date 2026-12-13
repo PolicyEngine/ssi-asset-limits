@@ -71,24 +71,41 @@ structure JSON files.
 ssi-asset-limits-gate --release-holdouts "$RELEASE_DIR"
 ```
 
-The preview shows how each measure differs from the gate. It cannot approve
-a run. After the rerun and admin checks, use the certified population H5
-and the independent review file.
+The preview explains how each measure differs from the gate. Mixed release
+IDs, unavailable results and inconsistent counts make measurements unknown.
+A preview can exit zero with `passed: null` and cannot approve a run.
+
+After the rerun and admin checks, use the same certified bundle, the
+original population H5 and the independent review file.
 
 ```bash
 ssi-asset-limits-gate "$RUN/certified" --checks-dir "$RUN/admin-checks" \
   --frame "$FRAME_H5" --review "$REVIEW_FILE" --out-dir "$RUN/gate"
 ```
 
-The gate verifies the checks against the run. It compares the frame with
-the dataset hash in the run metadata and writes `gate.json` and `gate.md`.
-All six items must pass for an exit code of zero. G1, G3 and G4 pass at
-exactly their limits; G2 and G5 need fewer than 2% and 5%. The first
-review line must start with `VERDICT: APPROVE` or `VERDICT: SHIP`. Missing
-inputs give an unknown result and block approval.
+The gate checks the 2026 baseline and both reforms for every chunk. It
+rejects sensitivity runs and checks the frame against the certified bundle
+and both recorded dataset hashes. The gate and publisher verify the person
+files, chunks, run metadata and every generated check CSV against the
+fingerprint written last by `ssi-asset-limits-admin-checks`.
+
+Only a **run** with all six items passing exits zero with `passed: true`.
+G1, G3 and G4 include both limits. G2 and G5 use the `ten_twenty` reform
+and require fewer than 2% and 5%, respectively. The gate compares weighted
+counts directly, so the displayed percentage can round to a limit from
+either side. The first review line must start with `VERDICT: APPROVE` or
+`VERDICT: SHIP`. An unknown item blocks approval.
+
+The command clears earlier `gate.json` and `gate.md` reports before checking
+the inputs. New reports identify the run and its metadata hash. If a hash
+differs, verification stops without writing an approval. A legacy
+fingerprint without table hashes leaves the readings visible and the run's
+items unknown. Regenerate the admin checks to verify such a run.
+
 To inspect the committed tables without the original person files or
 chunks, use `ssi-asset-limits-gate --archived-checks results/admin-checks`.
-That report is unverified and always exits with a failure.
+This separate diagnostic mode shows how the readings compare with the
+limits. The report is unverified and always exits with a failure.
 
 ### Current certified bundle
 

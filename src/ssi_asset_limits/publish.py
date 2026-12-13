@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -464,12 +465,12 @@ HELD_OUT_TABLES = {
 def held_out_checks(checks_dir: Path, run_dir: Path) -> dict:
     """Tables written by ``admin_checks`` for the same run, for the page.
 
-    Refuses tables whose recorded run outputs differ from ``run_dir``'s.
+    Verify the run inputs and all generated tables before reading them.
     """
 
-    verify_run_fingerprint(checks_dir, run_dir)
+    tables, _ = verify_run_fingerprint(checks_dir, run_dir)
     return {
-        name: pd.read_csv(checks_dir / f"{name}.csv")[columns].to_dict(
+        name: pd.read_csv(BytesIO(tables[f"{name}.csv"]))[columns].to_dict(
             orient="records"
         )
         for name, columns in HELD_OUT_TABLES.items()

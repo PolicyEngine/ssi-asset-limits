@@ -7,7 +7,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from ssi_asset_limits.admin_checks import FINGERPRINT_FILE, run_fingerprint
+from ssi_asset_limits import admin_checks
 from ssi_asset_limits.comparators import OACT_LETTERS
 from ssi_asset_limits.publish import (
     SCENARIOS,
@@ -423,11 +423,17 @@ def test_held_out_checks_are_embedded_when_given(tmp_path):
         json.dumps(
             {
                 "provenance": {"analysis_year": 2026},
-                "diagnostics": {"chunk_paths": [str(chunk)]},
+                "diagnostics": {"chunk_paths": [str(chunk)], "chunk_count": 1},
             }
         )
     )
-    (checks / FINGERPRINT_FILE).write_text(json.dumps(run_fingerprint(run)))
+    # The publisher verifies even the tables it does not display.
+    for writer in admin_checks.CHECK_TABLES:
+        (checks / f"{writer.__name__}.csv").touch()
+    manifest = admin_checks._fingerprint(
+        admin_checks.run_fingerprint(run), admin_checks._tables(checks)
+    )
+    (checks / admin_checks.FINGERPRINT_FILE).write_text(json.dumps(manifest))
     results = publish(run, tmp_path / "out", checks_dir=checks)
     tables = results["held_out_checks"]
     assert tables["recipients_by_fine_age"] == [

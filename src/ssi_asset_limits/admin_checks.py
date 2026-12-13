@@ -24,7 +24,11 @@ and CPS SSI reports.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
+from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -107,22 +111,85 @@ FINGERPRINT_FILE = "run_fingerprint.json"
 CODE_STATE_FILE = "code_state.json"
 
 
-def run_fingerprint(run_dir: Path) -> dict[str, str]:
-    """Hashes of the run tables and the household chunks the checks read."""
-    fingerprint = {name: sha256_file(run_dir / name) for name in RUN_FILES}
+class LegacyFingerprint(ValueError):
+    """The archived manifest authenticates neither the CSVs nor metadata."""
+
+
+def _metadata(run_dir: Path) -> dict:
     metadata = json.loads((run_dir / "run_metadata.json").read_text())
-    for path in metadata["diagnostics"]["chunk_paths"]:
-        fingerprint[f"chunk:{Path(path).name}"] = sha256_file(Path(path))
-    return fingerprint
-
-
-def verify_run_fingerprint(checks_dir: Path, run_dir: Path) -> None:
-    """Refuse checks computed from different person tables or chunks."""
-    recorded = json.loads((checks_dir / FINGERPRINT_FILE).read_text())
-    if recorded != run_fingerprint(run_dir):
-        raise ValueError(
-            f"{checks_dir} was computed from a different run than {run_dir}"
+    if not isinstance(metadata, dict) or not isinstance(
+        metadata.get("diagnostics"), dict
+    ):
+        raise ValueError("missing run diagnostics")
+    manifest = metadata["diagnostics"]
+    paths = manifest.get("chunk_paths")
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or not all(
+            isinstance(p, str) and p.strip() and Path(p).name for p in paths
         )
+        or len({Path(p).name for p in paths}) != len(paths)
+    ):
+        raise ValueError("missing or duplicate chunk identity")
+    _check_count(manifest, "chunk_count", len(paths))
+    if "chunks" in manifest:
+        chunks = manifest["chunks"]
+        if (
+            not isinstance(chunks, list)
+            or not all(isinstance(c, dict) for c in chunks)
+            or [c.get("path") for c in chunks] != paths
+        ):
+            raise ValueError("chunk identities disagree with chunk_paths")
+    return metadata
+
+
+def run_fingerprint(run_dir: Path) -> dict[str, str]:
+    """Bind all run metadata, including provenance and scenario receipts."""
+    metadata = _metadata(run_dir)
+    inputs = {
+        name: sha256_file(run_dir / name)
+        for name in (*RUN_FILES, "run_metadata.json")
+    }
+    for path in metadata["diagnostics"]["chunk_paths"]:
+        inputs[f"chunk:{Path(path).name}"] = sha256_file(Path(path))
+    return inputs
+
+
+def _tables(checks_dir: Path) -> dict[str, bytes]:
+    return {
+        f"{writer.__name__}.csv": (
+            checks_dir / f"{writer.__name__}.csv"
+        ).read_bytes()
+        for writer in CHECK_TABLES
+    }
+
+
+def _fingerprint(inputs: dict, tables: dict[str, bytes]) -> dict:
+    return {
+        "inputs": inputs,
+        "tables": {
+            name: hashlib.sha256(data).hexdigest()
+            for name, data in tables.items()
+        },
+    }
+
+
+def verify_run_fingerprint(
+    checks_dir: Path, run_dir: Path
+) -> tuple[dict[str, bytes], dict[str, str]]:
+    """Return the verified bytes so consumers never reopen changed CSVs."""
+    recorded = json.loads((checks_dir / FINGERPRINT_FILE).read_text())
+    if isinstance(recorded, dict) and set(RUN_FILES) <= recorded.keys():
+        raise LegacyFingerprint("legacy fingerprint lacks check table hashes")
+    tables = _tables(checks_dir)
+    inputs = run_fingerprint(run_dir)
+    if recorded != _fingerprint(inputs, tables):
+        raise ValueError(
+            f"{checks_dir} contains changed tables or was computed from "
+            f"a different run than {run_dir}"
+        )
+    return tables, inputs
 
 
 def _band(age: pd.Series, lower, upper) -> pd.Series:
@@ -135,7 +202,21 @@ def _band(age: pd.Series, lower, upper) -> pd.Series:
 
 
 def _wsum(weights: pd.Series, mask) -> float:
-    return float(weights[np.asarray(mask, dtype=bool)].sum())
+    return math.fsum(weights.to_numpy()[np.asarray(mask, dtype=bool)])
+
+
+def weight_sum(weights) -> Decimal:
+    """Keep the exact sum of the decimal weights for gate measurements.
+
+    Even fsum rounds 50 copies of 0.007 to 0.35000000000000003.
+    Preserve every place from 1e-324 to 1e308 plus room for the row count.
+    """
+    with localcontext(prec=660):
+        return sum((Decimal(str(w)) for w in weights), start=Decimal(0))
+
+
+def _display_pct(part: Decimal, total: Decimal) -> float:
+    return float(100 * Fraction(part) / Fraction(total)) if total else 0.0
 
 
 # CPS-reported SSI. Microcosm's take-up stage keeps a yes for every source
@@ -148,12 +229,62 @@ SSI_REPORT_COLUMN = "SSI_VAL"
 SOCIAL_SECURITY_REPORT_COLUMN = "SS_VAL"
 
 
-def load_frame_inputs(chunk_paths: list[str]) -> pd.DataFrame:
+def _require_observed(frame: pd.DataFrame, columns: list[str]) -> None:
+    """Check inputs before comparisons and sums can turn missing into zero."""
+    for column in columns:
+        if column not in frame:
+            raise ValueError(f"missing column {column}")
+        values = frame[column]
+        if values.isna().any():
+            raise ValueError(f"missing {column} observation")
+        # CPS source identifiers can be strings and can repeat across chunks.
+        if column.endswith("_id") and pd.api.types.is_string_dtype(values):
+            valid = values.str.strip().ne("").all()
+        else:
+            valid = (
+                pd.api.types.is_numeric_dtype(values)
+                and np.isfinite(values).all()
+            )
+        if not valid:
+            raise ValueError(f"invalid {column} observation")
+
+
+def _check_count(metadata: dict, key: str, actual: int) -> None:
+    count = metadata.get(key) if isinstance(metadata, dict) else None
+    if type(count) is not int or count != actual:
+        raise ValueError(f"run metadata {key}={count}, found {actual} rows")
+
+
+def load_frame_inputs(
+    chunk_paths: list[str], manifest: dict | None = None
+) -> pd.DataFrame:
     """Inputs the run does not write: Social Security, units, SSI reports."""
+    manifest = manifest or {}
+    chunks = manifest.get("chunks")
+    households = 0
     frames = []
-    for path in chunk_paths:
+    for index, path in enumerate(chunk_paths):
+        chunk = chunks[index] if chunks is not None else {}
         with pd.HDFStore(path, "r") as store:
             person = store["/person"]
+            if chunks is not None:
+                _check_count(chunk, "person_count", len(person))
+            if "household_count" in manifest or "household_count" in chunk:
+                count = len(store["/household"])
+                households += count
+                if "household_count" in chunk:
+                    _check_count(chunk, "household_count", count)
+        _require_observed(
+            person,
+            [
+                "person_id",
+                "person_marital_unit_id",
+                "person_source_id",
+                SSI_REPORT_COLUMN,
+                SOCIAL_SECURITY_REPORT_COLUMN,
+                *SOCIAL_SECURITY_COLUMNS,
+            ],
+        )
         frame = pd.DataFrame(
             {
                 "person_id": person["person_id"].to_numpy(),
@@ -172,6 +303,8 @@ def load_frame_inputs(chunk_paths: list[str]) -> pd.DataFrame:
             "person_id"
         ].transform("size")
         frames.append(frame)
+    if "household_count" in manifest:
+        _check_count(manifest, "household_count", households)
     inputs = pd.concat(frames, ignore_index=True)
     reporters = set(inputs.loc[inputs["row_reports_ssi"], "source_id"])
     inputs["reports_ssi"] = inputs["source_id"].isin(reporters)
@@ -214,17 +347,15 @@ def recipients_with_social_security(persons: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for label, lower, upper in POOLED_BANDS:
         band = recipient & _band(persons["age"], lower, upper)
-        both = _wsum(weights, band & persons["has_social_security"])
-        everyone = _wsum(weights, band)
+        both = weight_sum(weights[band & persons["has_social_security"]])
+        everyone = weight_sum(weights[band])
         ssa_both, ssa_all = SSA_WITH_SOCIAL_SECURITY[label]
         rows.append(
             {
                 "age_band": label,
                 "policyengine_recipients": everyone,
                 "policyengine_with_social_security": both,
-                "policyengine_share_pct": 100 * both / everyone
-                if everyone
-                else 0.0,
+                "policyengine_share_pct": _display_pct(both, everyone),
                 "ssa_with_social_security": ssa_both,
                 "ssa_share_pct": 100 * ssa_both / ssa_all,
             }
@@ -396,15 +527,15 @@ def new_recipients_by_reporting(persons: pd.DataFrame) -> pd.DataFrame:
     for scenario, recipients in groups:
         for label, lower, upper in POOLED_BANDS:
             band = recipients & _band(persons["age"], lower, upper)
-            total = _wsum(weights, band)
-            reporting = _wsum(weights, band & persons["reports_ssi"])
+            total = weight_sum(weights[band])
+            reporting = weight_sum(weights[band & persons["reports_ssi"]])
             rows.append(
                 {
                     "scenario": scenario,
                     "age_band": label,
                     "recipients": total,
                     "reporting_ssi_in_cps": reporting,
-                    "share_pct": 100 * reporting / total if total else 0.0,
+                    "share_pct": _display_pct(reporting, total),
                 }
             )
     return pd.DataFrame(rows)
@@ -431,16 +562,15 @@ def new_recipients_with_erased_social_security(
         for label, lower, upper in POOLED_BANDS:
             band = new & _band(persons["age"], lower, upper)
             affected = band & erased
-            total = _wsum(weights, band)
+            total = weight_sum(weights[band])
+            count = weight_sum(weights[affected])
             rows.append(
                 {
                     "scenario": reform,
                     "age_band": label,
                     "new_recipients": total,
-                    "with_erased_social_security": _wsum(weights, affected),
-                    "share_pct": 100 * _wsum(weights, affected) / total
-                    if total
-                    else 0.0,
+                    "with_erased_social_security": count,
+                    "share_pct": _display_pct(count, total),
                     "records": int(affected.sum()),
                     "median_reported_social_security": _weighted_median(
                         persons.loc[affected, "reported_social_security"],
@@ -532,15 +662,74 @@ def pool_definition_check(persons: pd.DataFrame) -> pd.DataFrame:
     )
 
 
-def run_checks(run_dir: Path, out_dir: Path) -> dict[str, pd.DataFrame]:
-    persons = pd.read_csv(run_dir / "persons.csv.gz")
+def _person_ids(frame: pd.DataFrame, source: str) -> set:
+    _require_observed(frame, ["person_id"])
+    ids = frame["person_id"]
+    if not ids.is_unique:
+        raise ValueError(f"{source} contains duplicate person_id values")
+    return set(ids)
+
+
+CHECK_TABLES = (
+    recipients_by_fine_age,
+    recipients_with_social_security,
+    recipients_by_marital_status,
+    resources_of_the_eligible,
+    new_recipient_decomposition,
+    new_recipients_by_reporting,
+    new_recipients_by_marital_status,
+    children,
+    new_recipients_with_erased_social_security,
+    pool_definition_check,
+)
+
+
+def _load_persons(run_dir: Path) -> pd.DataFrame:
+    """Require a complete, unambiguous population before computing shares."""
+    manifest = _metadata(run_dir)["diagnostics"]
+    persons = pd.read_csv(
+        run_dir / "persons.csv.gz", float_precision="round_trip"
+    )
     diagnostics = pd.read_csv(run_dir / "persons_diagnostics.csv.gz")
-    metadata = json.loads((run_dir / "run_metadata.json").read_text())
-    inputs = load_frame_inputs(metadata["diagnostics"]["chunk_paths"])
+    inputs = load_frame_inputs(manifest["chunk_paths"], manifest)
+    # A one-to-one inner join alone silently omits unmatched people.
+    ids = _person_ids(persons, "persons")
+    for name, frame in (("diagnostics", diagnostics), ("chunks", inputs)):
+        if _person_ids(frame, name) != ids:
+            raise ValueError(f"person_id sets differ in persons and {name}")
+    _check_count(manifest, "person_count", len(ids))
+    if "nesting" in manifest:
+        _check_count(manifest["nesting"], "person_count", len(ids))
     keep = [c for c in diagnostics.columns if c not in persons.columns]
+    # Only the frame establishes CPS reports and Social Security receipt.
+    overlap = (set(persons) | set(keep)) & set(inputs)
+    if overlap - {"person_id", "marital_unit_id"}:
+        raise ValueError("run columns would override frame inputs")
     persons = persons.merge(
         diagnostics[["person_id", *keep]], on="person_id", validate="1:1"
     ).merge(inputs, on="person_id", validate="1:1", suffixes=("", "_input"))
+    _require_observed(
+        persons,
+        [
+            "age",
+            "person_weight",
+            "ssi_countable_resources",
+            "ssi_baseline",
+            "ssi_ten_twenty",
+            "ssi_no_limit",
+            "is_ssi_eligible_no_limit",
+            "ssi_amount_if_eligible_no_limit",
+            "ssi_countable_income_no_limit",
+            "meets_ssi_resource_test_baseline",
+            "meets_ssi_resource_test_ten_twenty",
+            "meets_ssi_resource_test_no_limit",
+            "takes_up_ssi_if_eligible_baseline",
+            "is_ssi_aged_blind_disabled_baseline",
+            "meets_ssi_disability_criteria_baseline",
+        ],
+    )
+    if (persons["person_weight"] < 0).any():
+        raise ValueError("negative person_weight")
     if "marital_unit_id_input" in persons:
         # The run records marital units too; they must be the frame's.
         if not persons["marital_unit_id"].equals(
@@ -549,32 +738,29 @@ def run_checks(run_dir: Path, out_dir: Path) -> dict[str, pd.DataFrame]:
             raise ValueError("run and frame disagree on marital units")
         persons = persons.drop(columns="marital_unit_id_input")
     check_reporters_take_up(persons)
-    tables = {
-        "recipients_by_fine_age": recipients_by_fine_age(persons),
-        "recipients_with_social_security": recipients_with_social_security(
-            persons
-        ),
-        "recipients_by_marital_status": recipients_by_marital_status(persons),
-        "resources_of_the_eligible": resources_of_the_eligible(persons),
-        "new_recipient_decomposition": new_recipient_decomposition(persons),
-        "new_recipients_by_reporting": new_recipients_by_reporting(persons),
-        "new_recipients_by_marital_status": new_recipients_by_marital_status(
-            persons
-        ),
-        "children": children(persons),
-        "new_recipients_with_erased_social_security": (
-            new_recipients_with_erased_social_security(persons)
-        ),
-        "pool_definition_check": pool_definition_check(persons),
-    }
+    return persons
+
+
+def run_checks(run_dir: Path, out_dir: Path) -> dict[str, pd.DataFrame]:
+    receipt = out_dir / FINGERPRINT_FILE
+    receipt.unlink(missing_ok=True)
+    source = run_fingerprint(run_dir)
+    persons = _load_persons(run_dir)
+    tables = {writer.__name__: writer(persons) for writer in CHECK_TABLES}
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, table in tables.items():
-        table.to_csv(out_dir / f"{name}.csv", index=False)
-    (out_dir / FINGERPRINT_FILE).write_text(
-        json.dumps(run_fingerprint(run_dir), indent=2) + "\n"
-    )
+    generated = {
+        f"{name}.csv": table.to_csv(index=False).encode()
+        for name, table in tables.items()
+    }
+    for name, content in generated.items():
+        (out_dir / name).write_bytes(content)
     (out_dir / CODE_STATE_FILE).write_text(
         json.dumps(code_state(), indent=2) + "\n"
+    )
+    if source != run_fingerprint(run_dir):
+        raise ValueError("run inputs changed during admin checks")
+    receipt.write_text(
+        json.dumps(_fingerprint(source, generated), indent=2) + "\n"
     )
     return tables
 

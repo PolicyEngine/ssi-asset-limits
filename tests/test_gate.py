@@ -1,14 +1,17 @@
 import json
+import shutil
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from ssi_asset_limits import gate
-from ssi_asset_limits.admin_checks import FINGERPRINT_FILE, run_fingerprint
+from ssi_asset_limits import admin_checks, gate
+from ssi_asset_limits.admin_checks import FINGERPRINT_FILE
+from ssi_asset_limits.publish import held_out_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "results/admin-checks"
@@ -73,9 +76,12 @@ def test_fewer_than_means_the_limit_itself_fails(
     inputs, key, table, band, column, limit
 ):
     _, checks, _, _ = inputs
-    (checks / table).write_text(
-        f"age_band,scenario,share_pct,{column}\n"
-        f"{band},ten_twenty,{limit},100\n"
+    numerator = gate.MEASURES[table][0]
+    replace_table(
+        checks,
+        table,
+        f"age_band,scenario,share_pct,{column},{numerator}\n"
+        f"{band},ten_twenty,{limit},100,{limit}\n",
     )
     report = gate.evaluate_gate(*inputs)
     assert report["items"][key]["status"] == "fail"
@@ -135,45 +141,130 @@ def test_g4_unknown_if_weight_cannot_be_mapped(tmp_path):
     assert gate.married_share_pct(path) is None
 
 
+def make_run(run, frame, *, affected=False):
+    """A complete, tiny runner output with three receipts per chunk."""
+    run.mkdir()
+    ids = range(6)
+    people = pd.DataFrame(
+        {
+            "person_id": ids,
+            "household_id": ids,
+            "person_weight": [3905779, 1300000, 1082142, 90, 10, 100],
+            "age": [35, 71, 75, 68, 78, 50],
+            "ssi_countable_resources": [0, 0, 0, 2500, 2500, 2500],
+            "ssi_baseline": [100, 100, 100, 0, 0, 0],
+            "ssi_ten_twenty": 100,
+            "ssi_no_limit": 100,
+        }
+    )
+    people.to_csv(run / "persons.csv.gz", index=False)
+    pd.DataFrame(
+        {
+            "person_id": ids,
+            "is_ssi_eligible_no_limit": 1,
+            "ssi_amount_if_eligible_no_limit": 500,
+            "ssi_countable_income_no_limit": 400,
+            "meets_ssi_resource_test_baseline": [1, 1, 1, 0, 0, 0],
+            "meets_ssi_resource_test_ten_twenty": 1,
+            "meets_ssi_resource_test_no_limit": 1,
+            "is_ssi_aged_blind_disabled_baseline": 1,
+            "meets_ssi_disability_criteria_baseline": 1,
+            "takes_up_ssi_if_eligible_baseline": 1,
+        }
+    ).to_csv(run / "persons_diagnostics.csv.gz", index=False)
+    chunk = run / "chunk.h5"
+    pd.DataFrame(
+        {
+            "person_id": ids,
+            "person_marital_unit_id": ids,
+            "person_source_id": ids,
+            "SSI_VAL": 0,
+            "SS_VAL": [0, 100, 0, 0, 10 if affected else 0, 0],
+            **dict.fromkeys(admin_checks.SOCIAL_SECURITY_COLUMNS, 0),
+            "social_security_retirement": [0, 100, 0, 0, 0, 0],
+        }
+    ).to_hdf(chunk, key="person")
+    digest = gate.sha256_file(frame)
+    metadata = {
+        "provenance": {
+            "analysis_year": 2026,
+            "bundle_id": "us-test",
+            "policyengine_version": "test",
+            "model_package": "policyengine-us",
+            "model_version": "1",
+            "dataset": "tiny",
+            "dataset_build_id": "build",
+            "dataset_sha256": digest,
+            "code_commit": "abc",
+        },
+        "diagnostics": {
+            "chunk_paths": [str(chunk)],
+            "person_count": len(people),
+            "chunk_count": 1,
+            "source_sha256": digest,
+            "variant": None,
+            "workers": [
+                {
+                    "scenario": scenario,
+                    "chunk": str(chunk),
+                    "chunk_sha256": gate.sha256_file(chunk),
+                    "bundle_id": "us-test",
+                }
+                for scenario in gate.SCENARIOS
+            ],
+        },
+    }
+    (run / "run_metadata.json").write_text(json.dumps(metadata))
+    admin_checks.run_checks(run, run / "checks")
+
+
 @pytest.fixture(scope="module")
-def frame_path(tmp_path_factory):
-    return write_frame(tmp_path_factory.mktemp("gate") / "frame.h5")
+def sample(tmp_path_factory):
+    base = tmp_path_factory.mktemp("sample")
+    frame = write_frame(base / "frame.h5")
+    make_run(base / "run", frame)
+    return base / "run", frame
 
 
 @pytest.fixture
-def inputs(tmp_path, frame_path):
-    run = tmp_path / "run"
-    run.mkdir()
-    checks = tmp_path / "checks"
-    checks.mkdir()
-    chunk = run / "chunk.h5"
-    chunk.write_bytes(b"fixture")
-    (run / "persons.csv.gz").write_bytes(b"people")
-    (run / "persons_diagnostics.csv.gz").write_bytes(b"diagnostics")
-    (run / "run_metadata.json").write_text(
-        json.dumps(
-            {
-                "diagnostics": {"chunk_paths": [str(chunk)]},
-                "provenance": {"dataset_sha256": gate.sha256_file(frame_path)},
-            }
-        )
+def inputs(tmp_path, sample, monkeypatch):
+    source, frame = sample
+    # Stand in for the packaged release, without importing the engine.
+    release = SimpleNamespace(
+        bundle_id="us-test",
+        policyengine_version="test",
+        model_package=SimpleNamespace(name="policyengine-us", version="1"),
+        default_dataset="tiny",
+        certified_data_artifact=SimpleNamespace(build_id="build"),
+        datasets={"tiny": SimpleNamespace(sha256=gate.sha256_file(frame))},
     )
-    (checks / FINGERPRINT_FILE).write_text(json.dumps(run_fingerprint(run)))
-    (checks / gate.SOCIAL_SECURITY_TABLE).write_text(
-        "age_band,policyengine_recipients,policyengine_share_pct\n"
-        "65 or older,2382142,47.13\n18-64,3905779,0\n"
-    )
-    (checks / gate.ERASED_TABLE).write_text(
-        "age_band,scenario,share_pct,new_recipients\n"
-        "65 or older,no_limit,90,100\n65 or older,ten_twenty,1.99,100\n"
-    )
-    (checks / gate.REPORTING_TABLE).write_text(
-        "age_band,scenario,share_pct,recipients\n"
-        "65 or older,ten_twenty,90,100\n18-64,ten_twenty,4.99,100\n"
-    )
+    monkeypatch.setattr(gate, "_certified_release", lambda: release)
+    run = shutil.copytree(source, tmp_path / "run")
+    path = run / "run_metadata.json"
+    path.write_text(path.read_text().replace(str(source), str(run)))
+    checks = run / "checks"
+    refresh_metadata(run, checks)
     review = tmp_path / "review.md"
     review.write_text("VERDICT: APPROVE with notes\n")
-    return run, checks, frame_path, review
+    return run, checks, frame, review
+
+
+def refresh_metadata(run, checks):
+    receipt = checks / FINGERPRINT_FILE
+    data = json.loads(receipt.read_text())
+    data["inputs"]["run_metadata.json"] = gate.sha256_file(
+        run / "run_metadata.json"
+    )
+    receipt.write_text(json.dumps(data))
+
+
+def replace_table(checks, name, content):
+    # Exercise the parser even when the malformed file's hash is recorded.
+    (checks / name).write_text(content)
+    receipt = checks / FINGERPRINT_FILE
+    data = json.loads(receipt.read_text())
+    data["tables"][name] = gate.sha256_file(checks / name)
+    receipt.write_text(json.dumps(data))
 
 
 def test_cli_writes_a_verified_pass_then_fails_closed(
@@ -222,7 +313,14 @@ def test_cli_refuses_a_mismatch_before_writing(inputs, tmp_path, capsys):
 def test_one_bad_age_band_blocks_approval(inputs):
     _, checks, _, _ = inputs
     path = checks / gate.SOCIAL_SECURITY_TABLE
-    path.write_text(path.read_text().replace("2382142", "3000000"))
+    replace_table(
+        checks,
+        path.name,
+        "age_band,policyengine_recipients,"
+        "policyengine_with_social_security,"
+        "policyengine_share_pct\n18-64,3905779,0,0\n"
+        "65 or older,3000000,1500000,50\n",
+    )
     result = gate.evaluate_gate(*inputs)
     assert not result["passed"]
     counts = result["items"]["G1"]
@@ -246,7 +344,7 @@ def test_g4_needs_the_runs_dataset_hash(inputs, provenance):
     metadata = json.loads(path.read_text())
     metadata["provenance"] = provenance
     path.write_text(json.dumps(metadata))
-    # The fingerprint covers outputs and chunks, not the metadata file.
+    refresh_metadata(run, checks)
     result = gate.evaluate_gate(run, checks, frame, review)
     assert not result["passed"]
     assert "no dataset SHA-256" in result["note"]
@@ -287,7 +385,13 @@ def test_missing_or_invalid_share_is_unknown(inputs, row):
     if row is None:
         path.unlink()
     else:
-        path.write_text("age_band,scenario,share_pct,recipients\n" + row)
+        replace_table(
+            checks,
+            path.name,
+            "age_band,scenario,share_pct,recipients,reporting_ssi_in_cps\n"
+            + row
+            + ",0",
+        )
     report = gate.evaluate_gate(*inputs)
     assert not report["passed"]
     assert report["items"]["G5"]["status"] == "unknown"
@@ -379,3 +483,232 @@ def test_release_diagnostics_missing_is_unknown(tmp_path):
         )
     items = gate.release_preview(tmp_path)["items"]
     assert all(item["status"] == "unknown" for item in items.values())
+
+
+def test_copied_passing_table_cannot_override_failing_run(inputs, tmp_path):
+    _, passing, frame, review = inputs
+    run = tmp_path / "affected"
+    make_run(run, frame, affected=True)
+    checks = run / "checks"
+    report = gate.evaluate_gate(run, checks, frame, review)
+    assert report["items"]["G2"]["measured"] == 10
+    assert not report["passed"]
+    shutil.copyfile(passing / gate.ERASED_TABLE, checks / gate.ERASED_TABLE)
+    with pytest.raises(ValueError, match="changed tables"):
+        gate.evaluate_gate(run, checks, frame, review)
+    with pytest.raises(ValueError, match="changed tables"):
+        held_out_checks(checks, run)
+
+
+def test_all_generated_csvs_are_bound(inputs):
+    run, checks, _, _ = inputs
+    tables = sorted(checks.glob("*.csv"))
+    assert len(tables) == 10
+    for path in tables:
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")
+        with pytest.raises(ValueError, match="changed tables"):
+            gate.evaluate_gate(*inputs)
+        with pytest.raises(ValueError, match="changed tables"):
+            held_out_checks(checks, run)
+        path.write_bytes(original)
+
+
+def test_legacy_receipt_preserves_unverified_readings(inputs):
+    run, checks, _, _ = inputs
+    path = checks / FINGERPRINT_FILE
+    legacy = json.loads(path.read_text())["inputs"]
+    del legacy["run_metadata.json"]
+    path.write_text(json.dumps(legacy))
+    report = gate.evaluate_gate(*inputs)
+    assert "Unverified" in report["note"]
+    assert not report["passed"]
+    assert report["items"]["G1"]["measured"] == gate.COUNTS
+    assert report["items"]["G4"]["measured"] == 56
+    assert all(i["status"] == "unknown" for i in report["items"].values())
+    with pytest.raises(ValueError, match="legacy"):
+        held_out_checks(checks, run)
+
+
+@pytest.mark.parametrize(
+    "table,items,content",
+    [
+        (
+            gate.SOCIAL_SECURITY_TABLE,
+            ["G1", "G3"],
+            "scenario,age_band,policyengine_recipients,"
+            "policyengine_with_social_security,policyengine_share_pct\n"
+            "no_limit,18-64,3905779,0,0\nno_limit,65 or older,2382142,"
+            "1191071,50\n",
+        ),
+        (
+            gate.SOCIAL_SECURITY_TABLE,
+            ["G3"],
+            "age_band,policyengine_recipients,"
+            "policyengine_with_social_security,"
+            "policyengine_share_pct\n18-64,3905779,0,0\n"
+            "65 or older,2382142,0,50\n",
+        ),
+        (
+            gate.ERASED_TABLE,
+            ["G2"],
+            "scenario,age_band,new_recipients,with_erased_social_security,"
+            "share_pct\nten_twenty,65 or older,100,10,1\n",
+        ),
+        (
+            gate.REPORTING_TABLE,
+            ["G5"],
+            "scenario,age_band,recipients,reporting_ssi_in_cps,share_pct,"
+            "share_pct\nten_twenty,18-64,100,1,95,1\n",
+        ),
+        (
+            gate.REPORTING_TABLE,
+            ["G5"],
+            "scenario,age_band,recipients,reporting_ssi_in_cps,share_pct\n"
+            "ten_twenty,18-64,100,95,1\n",
+        ),
+        (
+            gate.REPORTING_TABLE,
+            ["G5"],
+            "scenario,age_band,recipients,share_pct\nten_twenty,18-64,100,1\n",
+        ),
+        (
+            gate.REPORTING_TABLE,
+            ["G5"],
+            "scenario,age_band,recipients,reporting_ssi_in_cps,share_pct\n"
+            "ten_twenty,18-64,100,1,1,extra\n",
+        ),
+        (
+            gate.ERASED_TABLE,
+            ["G2"],
+            "scenario,age_band,new_recipients,with_erased_social_security,"
+            "share_pct\nten_twenty,65 or older,100,1,1\n"
+            "ten_twenty,65 or older,100,1,1\n",
+        ),
+    ],
+)
+def test_malformed_bound_csv_is_unknown(inputs, table, items, content):
+    replace_table(inputs[1], table, content)
+    report = gate.evaluate_gate(*inputs)
+    assert not report["passed"]
+    assert all(report["items"][key]["status"] == "unknown" for key in items)
+
+
+@pytest.mark.parametrize(
+    "section,field,value",
+    [
+        ("provenance", "analysis_year", 2025),
+        ("diagnostics", "variant", "resource_deeming"),
+        ("provenance", "dataset_sha256", "f" * 64),
+        ("diagnostics", "source_sha256", "e" * 64),
+        ("provenance", "bundle_id", "us-other"),
+        ("diagnostics", "workers", []),
+        ("worker", "scenario", "no_limit"),
+        ("worker", "chunk_sha256", "a" * 64),
+        ("worker", "variant", "resource_deeming"),
+        ("worker", "bundle_id", "us-other"),
+    ],
+)
+def test_requires_certified_baseline_even_after_refresh(
+    inputs, section, field, value
+):
+    run, checks, _, _ = inputs
+    path = run / "run_metadata.json"
+    data = json.loads(path.read_text())
+    target = (
+        data["diagnostics"]["workers"][0]
+        if section == "worker"
+        else data[section]
+    )
+    target[field] = value
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="different run"):
+        gate.evaluate_gate(*inputs)
+    with pytest.raises(ValueError, match="different run"):
+        held_out_checks(checks, run)
+    refresh_metadata(run, checks)
+    report = gate.evaluate_gate(*inputs)
+    assert not report["passed"]
+    assert report["items"]["G1"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "problem", ["missing", "empty", "duplicate", "basename", "count", "chunks"]
+)
+def test_requires_unique_complete_chunks(inputs, problem):
+    run, checks, _, _ = inputs
+    path = run / "run_metadata.json"
+    data = json.loads(path.read_text())
+    d = data["diagnostics"]
+    chunk = d["chunk_paths"][0]
+    if problem == "missing":
+        del d["chunk_paths"]
+    elif problem == "empty":
+        d.update(chunk_paths=[], chunk_count=0)
+    elif problem == "count":
+        d["chunk_count"] = 2
+    elif problem == "chunks":
+        d["chunks"] = [{"path": "other.h5"}]
+    else:
+        other = (
+            chunk
+            if problem == "duplicate"
+            else str(run / "other" / "chunk.h5")
+        )
+        d.update(chunk_paths=[chunk, other], chunk_count=2)
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="chunk"):
+        gate.evaluate_gate(*inputs)
+    with pytest.raises(ValueError, match="chunk"):
+        admin_checks.run_checks(run, checks)
+    assert not (checks / FINGERPRINT_FILE).exists()
+
+
+def test_failed_verification_removes_previous_approval(inputs, tmp_path):
+    run, checks, frame, review = inputs
+    output = tmp_path / "out"
+    args = [
+        str(run),
+        "--checks-dir",
+        str(checks),
+        "--frame",
+        str(frame),
+        "--review",
+        str(review),
+        "--out-dir",
+        str(output),
+    ]
+    assert gate.main(args) == 0
+    first = json.loads((output / "gate.json").read_text())
+    digest = gate.sha256_file(run / "run_metadata.json")
+    assert first["passed"] is True
+    assert first["run"]["metadata_sha256"] == digest
+    assert digest in (output / "gate.md").read_text()
+    (run / "persons.csv.gz").write_bytes(b"changed")
+    with pytest.raises(SystemExit) as error:
+        gate.main(args)
+    assert error.value.code == 2
+    assert not (output / "gate.json").exists()
+    assert not (output / "gate.md").exists()
+
+
+def test_only_legacy_workers_may_omit_bundle_ids(inputs):
+    run, checks, _, _ = inputs
+    path = run / "run_metadata.json"
+    data = json.loads(path.read_text())
+    manifest = data["diagnostics"]
+    workers = manifest["workers"]
+    del workers[0]["bundle_id"]
+    path.write_text(json.dumps(data))
+    refresh_metadata(run, checks)
+    assert not gate.evaluate_gate(*inputs)["passed"]
+
+    # The published 6.2.5 records omit every bundle and variant field.
+    release = gate._certified_release()
+    release.bundle_id = data["provenance"]["bundle_id"] = "us-6.2.5"
+    del manifest["variant"]
+    for worker in workers[1:]:
+        del worker["bundle_id"]
+    path.write_text(json.dumps(data))
+    refresh_metadata(run, checks)
+    assert gate.evaluate_gate(*inputs)["passed"]
