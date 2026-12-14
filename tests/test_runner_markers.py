@@ -35,7 +35,9 @@ def test_worker_invalidates_receipt_then_atomically_records_hashes(
     tmp_path, monkeypatch, published
 ):
     chunk = tmp_path / "chunk.h5"
-    chunk.write_bytes(b"households")
+    with pd.HDFStore(chunk, "w") as store:
+        store.put("person", pd.DataFrame({"person_id": [1]}))
+        store.put("household", pd.DataFrame({"household_id": [1]}))
     marker = tmp_path / "receipt.json"
     marker.write_text('{"bundle_id": "us-6.2.5"}')
     (tmp_path / "persons.csv.gz").write_bytes(b"previous results")

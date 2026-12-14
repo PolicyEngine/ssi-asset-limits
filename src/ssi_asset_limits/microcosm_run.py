@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import io
 import json
 import os
 import re
@@ -116,6 +117,44 @@ def write_marker(path: Path, data: dict) -> None:
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def write_bytes(path: Path, data: bytes) -> None:
+    """Publish exactly these bytes in one rename on the same filesystem."""
+    stream = NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def csv_gz_bytes(frame: pd.DataFrame) -> bytes:
+    buffer = io.BytesIO()
+    frame.to_csv(buffer, index=False, compression="gzip")
+    return buffer.getvalue()
+
+
+def _check_engine_ids(
+    chunk: Path, persons: pd.DataFrame, households: pd.DataFrame
+) -> None:
+    """Every person and household in the chunk, each exactly once."""
+    with pd.HDFStore(chunk, "r") as store:
+        expected = {
+            "person_id": set(store["person"]["person_id"]),
+            "household_id": set(store["household"]["household_id"]),
+        }
+    for frame, identifier in (
+        (persons, "person_id"),
+        (households, "household_id"),
+    ):
+        ids = frame[identifier]
+        if ids.duplicated().any() or set(ids) != expected[identifier]:
+            raise ValueError(
+                f"{chunk}: engine {identifier} values differ from the chunk"
+            )
 
 
 def _read_marker(path: Path) -> dict:
@@ -569,6 +608,7 @@ def run_worker(
         diagnostics[f"{name}_{scenario}"] = _calculate(
             simulation, name, "person"
         )
+    _check_engine_ids(chunk, persons, households)
     destination.mkdir(parents=True, exist_ok=True)
     receipt_path = destination / "receipt.json"
     receipt_path.unlink(missing_ok=True)
@@ -576,9 +616,12 @@ def run_worker(
     for name, frame in zip(
         WORKER_TABLES, (persons, households, diagnostics), strict=True
     ):
+        # Hash the bytes this worker made, not the file afterwards: a worker
+        # left running by a killed coordinator may still write here.
         path = destination / f"{name}.csv.gz"
-        frame.to_csv(path, index=False)
-        output_sha256[path.name] = sha256_file(path)
+        data = csv_gz_bytes(frame)
+        write_bytes(path, data)
+        output_sha256[path.name] = sha256_bytes(data)
     receipt = {
         "bundle_id": release.bundle_id,
         "bundle_manifest_sha256": release.source_sha256,
@@ -702,8 +745,10 @@ def _admitted(arguments: list[str]) -> None:
 
 
 def _run_in_group(command: list[str]) -> int:
-    # A synchronous child in a new group can be terminated on interruption;
-    # no engine worker or gate process survives this coordinator.
+    # A synchronous child in a new group is terminated on a catchable
+    # interruption. A coordinator killed outright can leave its worker
+    # running, so workers hash their own bytes and assembly rejects any file
+    # that changed after its receipt.
     process = subprocess.Popen(command, start_new_session=True)
     try:
         return process.wait()

@@ -138,16 +138,26 @@ producing a run, not tampering. They must catch:
 - stale, partial or interrupted files, including a later partial rerun that
   overwrites one table;
 - a resume that mixes code revisions, bundles or chunks;
-- two processes writing one run;
+- two processes writing one run, including a worker still running after its
+  coordinator was killed;
 - arithmetic that moves a value across a limit;
 - malformed, repeated or out-of-range data;
-- a run that leaves out part of the certified population;
+- a run that leaves out part of the certified population, including an
+  engine that returns fewer or repeated people;
 - schema changes in the frame.
+
+The limits apply to the numbers the run records. Workers write weights as
+decimal text, and the engine holds them as 32-bit floats, whose shortest
+decimal can differ from the binary value by about one part in ten million.
+A share within that distance of a limit is judged on the recorded decimal.
 
 They cannot catch someone who edits a run's files and rewrites its receipt
 (`run_receipt.json`) to match, because a check that reads only local files
-cannot tell that from a real run. The defences against that are review and
-the receipt digest committed with the published results.
+cannot tell that from a real run. Nor can they catch another program
+replacing the certified dataset or the frame while the runner or the gate is
+reading it: each hashes the file and then reads it by path. The defences
+against both are review and the receipt digest committed with the published
+results.
 
 ### Current certified bundle
 

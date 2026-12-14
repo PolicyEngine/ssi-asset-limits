@@ -26,7 +26,7 @@ NEW = {41: 600.0, 45: 600.0, 90: 600.0, 101: 600.0, 102: 600.0}
 NONE = {**dict.fromkeys(NEW, 0.0), 90: 600.0}
 
 
-def sealed_run(tmp_path, monkeypatch, erased_weight):
+def sealed_run(tmp_path, monkeypatch, erased_weight, before_run=None):
     tables = synthetic_tables()
     person = tables["/person"]
     person["age"] = np.array(AGES, dtype="int16")
@@ -43,6 +43,8 @@ def sealed_run(tmp_path, monkeypatch, erased_weight):
         (1e12, 1e12): {("ssi", "person"): NEW},
     }
     out, _ = build_workflow(tmp_path, monkeypatch, tables, values)
+    if before_run is not None:
+        before_run()
     runner.run(out, 3, None, None)
     return out
 
