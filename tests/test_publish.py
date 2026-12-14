@@ -7,10 +7,11 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from ssi_asset_limits import admin_checks
+from ssi_asset_limits import admin_checks, microcosm_run, run_receipt
 from ssi_asset_limits.comparators import OACT_LETTERS
 from ssi_asset_limits.microcosm_run import sha256_file
 from ssi_asset_limits.publish import (
+    HELD_OUT_TABLES,
     SCENARIOS,
     baseline_by_age,
     build_results,
@@ -20,6 +21,7 @@ from ssi_asset_limits.publish import (
     scenario_resource_bins,
     scenario_summary,
 )
+from ssi_asset_limits.run_receipt import RESTORE, write_receipt
 
 KEYS = ["baseline"] + [spec.key for spec in SCENARIOS]
 
@@ -145,12 +147,7 @@ def test_oact_letters_sum_to_their_totals_within_rounding():
 def test_publish_round_trip(tmp_path):
     persons, households = toy_frames()
     run = tmp_path / "run"
-    run.mkdir()
-    persons.to_csv(run / "persons.csv.gz", index=False)
-    households.to_csv(run / "households.csv.gz", index=False)
-    (run / "run_metadata.json").write_text(
-        json.dumps({"provenance": {"analysis_year": 2026}})
-    )
+    write_run(run, persons, households)
     out = tmp_path / "out"
     results = publish(run, out)
     written = json.loads((out / "results.json").read_text())
@@ -160,6 +157,26 @@ def test_publish_round_trip(tmp_path):
         "ten_twenty",
         "no_limit",
     ]
+
+
+def test_receipted_runner_summary(tmp_path):
+    """Exercise the runner's two-person example with a finished run."""
+    from tests.test_microcosm_run import provenance, run_frames
+
+    persons, households, _ = run_frames()
+    run = tmp_path / "run"
+    write_run(run, persons, households, **provenance())
+    published = publish(run, tmp_path / "out")
+    assert published["provenance"] == {
+        key: value
+        for key, value in provenance().items()
+        if key != "method_note"
+    }
+    assert published["baseline"]["total_recipients"] == 20
+    assert published["baseline"]["total_federal_ssi"] == 120_000
+    for scenario in published["scenarios"]:
+        assert metric(scenario["summary"], "new_recipients") == 20
+        assert metric(scenario["summary"], "annual_ssi_cost") == 80_000
 
 
 @st.composite
@@ -322,17 +339,7 @@ def test_no_change_reform_publishes_zero_deltas():
 def test_sensitivity_runs_cannot_be_published_as_the_estimate(tmp_path):
     persons, households = toy_frames()
     run = tmp_path / "run"
-    run.mkdir()
-    persons.to_csv(run / "persons.csv.gz", index=False)
-    households.to_csv(run / "households.csv.gz", index=False)
-    (run / "run_metadata.json").write_text(
-        json.dumps(
-            {
-                "provenance": {"analysis_year": 2026},
-                "diagnostics": {"variant": "resource_deeming"},
-            }
-        )
-    )
+    write_run(run, persons, households, "resource_deeming")
     with pytest.raises(ValueError, match="sensitivity run"):
         publish(run, tmp_path / "out")
     results = publish(run, tmp_path / "variant-out", allow_variant=True)
@@ -342,128 +349,67 @@ def test_sensitivity_runs_cannot_be_published_as_the_estimate(tmp_path):
     ]
 
 
-def test_held_out_checks_are_embedded_when_given(tmp_path):
+def test_held_out_checks_are_recomputed_from_verified_run(tmp_path):
     persons, households = toy_frames()
     run = tmp_path / "run"
-    run.mkdir()
-    persons.to_csv(run / "persons.csv.gz", index=False)
-    households.to_csv(run / "households.csv.gz", index=False)
-    (run / "run_metadata.json").write_text(
-        json.dumps({"provenance": {"analysis_year": 2026}})
-    )
-    checks = tmp_path / "checks"
-    checks.mkdir()
-    pd.DataFrame(
-        {
-            "age_band": ["60-64"],
-            "policyengine_recipients": [92_000.0],
-            "policyengine_share_pct": [1.5],
-            "ssa_share_pct": [10.5],
-            "ssa_recipients": [779_505.0],
-        }
-    ).to_csv(checks / "recipients_by_fine_age.csv", index=False)
-    pd.DataFrame(
-        {
-            "age_band": ["65 or older"],
-            "policyengine_share_pct": [16.1],
-            "ssa_share_pct": [57.1],
-            "extra": [1],
-        }
-    ).to_csv(checks / "recipients_with_social_security.csv", index=False)
-    pd.DataFrame(
-        {
-            "marital_status": ["No spouse"],
-            "ssa_category": ["No spouse"],
-            "policyengine_share_pct": [78.5],
-            "ssa_share_pct": [91.8],
-        }
-    ).to_csv(checks / "recipients_by_marital_status.csv", index=False)
-    pd.DataFrame(
-        {
-            "scenario": ["ten_twenty"],
-            "age_band": ["18-64"],
-            "recipients": [153_211.0],
-            "reporting_ssi_in_cps": [23_345.0],
-            "share_pct": [15.2],
-        }
-    ).to_csv(checks / "new_recipients_by_reporting.csv", index=False)
-    pd.DataFrame(
-        {
-            "scenario": ["ten_twenty"],
-            "age_band": ["All ages"],
-            "new_recipients": [515_839.0],
-            "with_spouse": [349_739.0],
-            "share_pct": [67.8],
-        }
-    ).to_csv(checks / "new_recipients_by_marital_status.csv", index=False)
-    pd.DataFrame(
-        {
-            "measure": ["Under 18 and aged, blind or disabled"],
-            "records": [98],
-            "weighted": [307_319.0],
-        }
-    ).to_csv(checks / "children.csv", index=False)
-    pd.DataFrame(
-        {
-            "scenario": ["ten_twenty"],
-            "age_band": ["65 or older"],
-            "new_recipients": [362_628.0],
-            "with_erased_social_security": [195_000.0],
-            "share_pct": [53.8],
-            "records": [41],
-            "median_reported_social_security": [24_111.0],
-        }
-    ).to_csv(
-        checks / "new_recipients_with_erased_social_security.csv", index=False
-    )
-    persons[["person_id"]].to_csv(
-        run / "persons_diagnostics.csv.gz", index=False
-    )
-    chunk = tmp_path / "chunk_0000.h5"
-    chunk.write_bytes(b"chunk")
-    (run / "run_metadata.json").write_text(
-        json.dumps(
-            {
-                "provenance": {"analysis_year": 2026},
-                "diagnostics": {"chunk_paths": [str(chunk)], "chunk_count": 1},
-            }
-        )
-    )
-    # The publisher verifies even the tables it does not display.
-    for writer in admin_checks.CHECK_TABLES:
-        (checks / f"{writer.__name__}.csv").touch()
-    manifest = admin_checks._fingerprint(
-        admin_checks.run_fingerprint(run), admin_checks._tables(checks)
-    )
-    (checks / admin_checks.FINGERPRINT_FILE).write_text(json.dumps(manifest))
-    results = publish(run, tmp_path / "out", checks_dir=checks)
-    tables = results["held_out_checks"]
-    assert tables["recipients_by_fine_age"] == [
-        {
-            "age_band": "60-64",
-            "policyengine_recipients": 92_000.0,
-            "ssa_recipients": 779_505.0,
-        }
+    write_run(run, persons, households, erased=True)
+    other = tmp_path / "other"
+    write_run(other, persons, households)
+    copied = admin_checks.run_checks(other, run / "checks")
+    name = "new_recipients_with_erased_social_security"
+    assert copied[name].with_erased_social_security.sum() == 0
+
+    tables = publish(run, tmp_path / "out")["held_out_checks"]
+    assert tables.keys() == HELD_OUT_TABLES.keys()
+    for key, columns in HELD_OUT_TABLES.items():
+        assert list(tables[key][0]) == columns
+    (older,) = [
+        row
+        for row in tables[name]
+        if row["age_band"] == "65 or older" and row["scenario"] == "ten_twenty"
     ]
-    assert "extra" not in tables["recipients_with_social_security"][0]
-    assert "held_out_checks" not in publish(run, tmp_path / "out2")
-    # Tables from a different run, or from different chunks, are refused.
-    chunk.write_bytes(b"other chunk")
-    with pytest.raises(ValueError, match="different run"):
-        publish(run, tmp_path / "out4", checks_dir=checks)
-    chunk.write_bytes(b"chunk")
-    persons.assign(age=persons["age"] + 1).to_csv(
-        run / "persons.csv.gz", index=False
-    )
-    with pytest.raises(ValueError, match="different run"):
-        publish(run, tmp_path / "out3", checks_dir=checks)
+    assert older["with_erased_social_security"] == 100
+    assert older["share_pct"] == 100
+
+
+@pytest.mark.parametrize(
+    "file", ["persons.csv.gz", "households.csv.gz", "chunk.h5"]
+)
+def test_publisher_refuses_changed_run_files(tmp_path, file):
+    persons, households = toy_frames()
+    run = tmp_path / "run"
+    write_run(run, persons, households)
+    if file == "households.csv.gz":
+        households["household_net_income_ten_twenty"] = households[
+            "household_net_income_no_limit"
+        ]
+        households.to_csv(run / file, index=False)
+    elif file == "persons.csv.gz":
+        persons.assign(age=persons.age + 1).to_csv(run / file, index=False)
+    else:
+        (run / file).write_bytes(b"other chunk")
+    with pytest.raises(ValueError, match="differs from the run receipt"):
+        publish(run, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("legacy", ["main", "sensitivity"])
+def test_publisher_refuses_legacy_runs(tmp_path, legacy):
+    persons, households = toy_frames()
+    run, other = tmp_path / "main", tmp_path / "sensitivity"
+    write_run(run, persons, households)
+    write_run(other, persons, households, "resource_deeming")
+    (tmp_path / legacy / "run_receipt.json").unlink()
+    with pytest.raises(run_receipt.LegacyRun):
+        publish(run, tmp_path / "out", sensitivity_dirs=[other])
+    assert not (tmp_path / "out").exists()
 
 
 PROVENANCE = {
     "analysis_year": 2026,
     "bundle_id": "us-6.2.5",
     "policyengine_version": "6.2.5",
-    "dataset_sha256": "abc",
+    "dataset_sha256": "b" * 64,
     "dataset_build_id": "build",
     "model_version": "2.2.1",
     "code_commit": "c0ffee",
@@ -472,42 +418,96 @@ PROVENANCE = {
 }
 
 
-def write_run(path, persons, households, variant=None, **overrides):
+def write_run(
+    path, persons, households, variant=None, *, erased=False, **overrides
+):
+    """One complete chunk, including the observations for held-out checks."""
     path.mkdir()
     persons.to_csv(path / "persons.csv.gz", index=False)
     households.to_csv(path / "households.csv.gz", index=False)
+    observations = persons[["person_id", "household_id"]].copy()
+    for scenario in KEYS:
+        for flag in microcosm_run.DIAGNOSTIC_FLAGS:
+            observations[f"{flag}_{scenario}"] = 1
+    observations["ssi_amount_if_eligible_no_limit"] = 8000
+    observations["ssi_countable_income_no_limit"] = 0
+    observations.to_csv(path / "persons_diagnostics.csv.gz", index=False)
+    chunk = path / "chunk.h5"
+    with pd.HDFStore(chunk, "w") as store:
+        store.put(
+            "person",
+            pd.DataFrame(
+                {
+                    "person_id": persons.person_id,
+                    "person_marital_unit_id": persons.household_id,
+                    "person_source_id": persons.person_id,
+                    "SS_VAL": [100 if erased else 0]
+                    + [0] * (len(persons) - 1),
+                    "SSI_VAL": 0,
+                    **dict.fromkeys(admin_checks.SOCIAL_SECURITY_COLUMNS, 0),
+                }
+            ),
+        )
+        store.put("household", households[["household_id"]])
     provenance = {**PROVENANCE, **overrides}
+    counts = {"person_count": len(persons), "household_count": len(households)}
+    reform = variant if variant != RESTORE else None
+    source = microcosm_run.variant_source_sha256(reform)
+    code = run_receipt.code_digest()
     diagnostics = {
+        **counts,
+        "variant": variant,
+        "source_sha256": provenance["dataset_sha256"],
+        "variant_source_sha256": source,
         "bundle_manifest_sha256": "a" * 64,
+        "code_digest": code,
         "workers": [
             {
                 "scenario": scenario,
                 "bundle_id": provenance["bundle_id"],
                 "bundle_manifest_sha256": "a" * 64,
                 "code_commit": provenance["code_commit"],
+                "code_digest": code,
+                "variant": reform,
+                "variant_source_sha256": source,
+                "chunk": str(chunk),
+                "chunk_sha256": sha256_file(chunk),
+                "output_sha256": {
+                    name: sha256_file(path / name)
+                    for name in run_receipt.TABLES
+                },
             }
             for scenario in KEYS
         ],
     }
-    if variant is not None:
-        diagnostics.update(variant=variant, variant_source_sha256="f00d")
-    if variant == "restore_cps_social_security":
+    if variant == RESTORE:
+        diagnostics["certified_chunk_paths"] = [str(chunk)]
         # Every household counts as rerun unless a test says otherwise.
         (path / "chunks").mkdir()
-        with pd.HDFStore(path / "chunks" / "repaired.h5", "w") as store:
-            store.put(
-                "/household",
-                pd.DataFrame({"household_id": households["household_id"]}),
-            )
-        diagnostics["repaired_chunk"] = "elsewhere/chunks/repaired.h5"
-        set_candidate(diagnostics, path / "chunks" / "repaired.h5", 3_566)
+        repaired = path / "chunks" / "repaired.h5"
+        households[["household_id"]].to_hdf(repaired, key="household")
+        set_candidate(diagnostics, repaired, 3_566)
+    else:
+        diagnostics.update(
+            chunk_count=1,
+            chunk_paths=[str(chunk)],
+            chunks=[
+                {"path": str(chunk), "sha256": sha256_file(chunk), **counts}
+            ],
+        )
     metadata = {"provenance": provenance, "diagnostics": diagnostics}
-    (path / "run_metadata.json").write_text(json.dumps(metadata))
+    write_metadata(path, metadata)
     return metadata
+
+
+def write_metadata(path, metadata):
+    (path / "run_metadata.json").write_text(json.dumps(metadata))
+    write_receipt(path)
 
 
 def set_candidate(diagnostics, path, households):
     digest = sha256_file(path)
+    diagnostics["repaired_chunk"] = str(path)
     diagnostics["candidate"] = {
         "households": households,
         "sha256": digest,
@@ -515,6 +515,7 @@ def set_candidate(diagnostics, path, households):
         "bundle_manifest_sha256": diagnostics["bundle_manifest_sha256"],
     }
     for worker in diagnostics["workers"]:
+        worker["chunk"] = str(path)
         worker["chunk_sha256"] = digest
 
 
@@ -613,7 +614,10 @@ def test_sensitivity_runs_are_summarised_beside_the_estimate(tmp_path):
     assert by_age["total_all_ages"]["new_recipient_records"] == 2
     assert "3,566 households" in sens["description"]
     assert sens["provenance"]["code_commit"] == "beef"
-    assert sens["provenance"]["variant_source_sha256"] == "f00d"
+    assert sens["provenance"]["variant_source_sha256"] is None
+    assert sens["provenance"]["run_receipt_sha256"] == sha256_file(
+        tmp_path / "restored" / "run_receipt.json"
+    )
     ten = next(s for s in sens["scenarios"] if s["key"] == "ten_twenty")
     total = next(
         r for r in ten["by_age"] if r["age_group"] == "total_all_ages"
@@ -633,6 +637,71 @@ def test_sensitivity_runs_are_summarised_beside_the_estimate(tmp_path):
         # Weights 100, 50, 10: the two largest hold 93.75 percent.
         "households_with_99pct_of_weight": 3,
     }
+
+
+@pytest.mark.parametrize("variant", [RESTORE, "resource_deeming"])
+def test_publisher_verifies_assembled_sensitivity(tmp_path, variant):
+    persons, households = toy_frames()
+    run, other = tmp_path / "run", tmp_path / "other"
+    write_run(run, persons, households)
+    write_run(other, persons, households, variant)
+    persons.assign(ssi_ten_twenty=persons.ssi_baseline).to_csv(
+        other / "persons.csv.gz", index=False
+    )
+    with pytest.raises(ValueError, match=r"persons.csv.gz differs"):
+        publish(run, tmp_path / "out", sensitivity_dirs=[other])
+    assert not (tmp_path / "out").exists()
+
+
+def test_restoration_cannot_be_published_as_deeming(tmp_path):
+    persons, households = toy_frames()
+    run, other = tmp_path / "run", tmp_path / "other"
+    certified = write_run(run, persons, households)
+    metadata = write_run(other, persons, households, RESTORE)
+    metadata["diagnostics"]["variant"] = "resource_deeming"
+    (other / "run_metadata.json").write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="run_metadata.json differs"):
+        publish(run, tmp_path / "out", sensitivity_dirs=[other])
+    # A label mix-up during production cannot even get a matching receipt.
+    with pytest.raises(ValueError, match="splice fields"):
+        write_receipt(other)
+    with pytest.raises(ValueError, match="splice fields"):
+        check_sensitivity(persons, metadata, persons, certified, other)
+
+
+@pytest.mark.parametrize("variant", [RESTORE, "resource_deeming"])
+@pytest.mark.parametrize(
+    "field", ["code_digest", "variant_source_sha256", "variant"]
+)
+def test_publisher_rejects_mixed_sensitivity_workers(tmp_path, variant, field):
+    persons, households = toy_frames()
+    run, other = tmp_path / "run", tmp_path / "other"
+    write_run(run, persons, households)
+    metadata = write_run(other, persons, households, variant)
+    worker = metadata["diagnostics"]["workers"][1]
+    if field == "variant":
+        worker[field] = None if worker[field] else "resource_deeming"
+    else:
+        worker[field] = "f" * 64
+    write_metadata(other, metadata)
+    with pytest.raises(ValueError, match=field):
+        publish(run, tmp_path / "out", sensitivity_dirs=[other])
+    assert not (tmp_path / "out").exists()
+
+
+def test_publisher_uses_sensitivity_receipt_label(tmp_path):
+    persons, households = toy_frames()
+    run, other = tmp_path / "run", tmp_path / "other"
+    write_run(run, persons, households)
+    write_run(other, persons, households, "resource_deeming")
+    results = publish(run, tmp_path / "out", sensitivity_dirs=[other])
+    (sensitivity,) = results["sensitivities"]
+    assert sensitivity["key"] == "resource_deeming"
+    assert sensitivity["provenance"]["variant_source_sha256"] == (
+        microcosm_run.variant_source_sha256("resource_deeming")
+    )
+    with pytest.raises(ValueError, match="not a sensitivity run"):
+        publish(run, tmp_path / "bad", sensitivity_dirs=[run])
 
 
 @pytest.mark.parametrize(
@@ -699,7 +768,7 @@ def test_a_spliced_rerun_may_change_only_the_households_it_reran(tmp_path):
     metadata_path = tmp_path / "restored" / "run_metadata.json"
     metadata = json.loads(metadata_path.read_text())
     metadata["diagnostics"]["candidate"]["households"] = 1
-    metadata_path.write_text(json.dumps(metadata))
+    write_metadata(metadata_path.parent, metadata)
     with pytest.raises(ValueError, match="changes 2 households"):
         publish(
             tmp_path / "run",
@@ -707,7 +776,7 @@ def test_a_spliced_rerun_may_change_only_the_households_it_reran(tmp_path):
             sensitivity_dirs=[tmp_path / "restored"],
         )
     metadata["diagnostics"]["candidate"]["households"] = 2
-    metadata_path.write_text(json.dumps(metadata))
+    write_metadata(metadata_path.parent, metadata)
     publish(
         tmp_path / "run",
         tmp_path / "out2",
@@ -730,9 +799,8 @@ def test_a_spliced_rerun_may_not_change_flags_or_other_households(tmp_path):
         path = tmp_path / name / "run_metadata.json"
         metadata = json.loads(path.read_text())
         set_candidate(metadata["diagnostics"], repaired, 1)
-        metadata["diagnostics"]["repaired_chunk"] = str(repaired)
         (tmp_path / name / "chunks" / "repaired.h5").unlink()
-        path.write_text(json.dumps(metadata))
+        write_metadata(path.parent, metadata)
         return tmp_path / name
 
     inside = persons.assign(
@@ -760,6 +828,9 @@ def test_results_record_the_code_that_published_them(tmp_path):
     results = publish(tmp_path / "run", tmp_path / "out")
     state = results["published_with"]["publisher"]
     assert set(state) == {"code_commit", "code_dirty"}
+    assert results["published_with"]["run_receipt_sha256"] == sha256_file(
+        tmp_path / "run" / "run_receipt.json"
+    )
 
 
 def test_published_deeming_run_used_the_reform_in_the_repository():
@@ -788,7 +859,7 @@ def test_a_spliced_rerun_without_its_repaired_chunk_is_refused(tmp_path):
         "restore_cps_social_security",
     )
     (tmp_path / "restored" / "chunks" / "repaired.h5").unlink()
-    with pytest.raises(ValueError, match="repaired chunk"):
+    with pytest.raises(ValueError, match=r"repaired\.h5 is missing"):
         publish(
             tmp_path / "run",
             tmp_path / "out",

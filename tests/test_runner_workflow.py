@@ -27,11 +27,20 @@ G5 = [10.00000000000006, 190.00000000000114]
 
 @pytest.fixture
 def workflow(tmp_path, monkeypatch):
-    out = tmp_path / "run"
-    source = tmp_path / "source.h5"
     tables = synthetic_tables()
     tables["/person"]["person_weight"] = [*G2, 7.0, *G5]
     tables["/household"]["household_weight"] = [*G2, 7.0]
+    return build_workflow(tmp_path, monkeypatch, tables)
+
+
+def build_workflow(tmp_path, monkeypatch, tables, scenario_values=None):
+    """A runner over a tiny HDF with the engine replaced by table lookups.
+
+    ``scenario_values`` maps a reform's (individual, couple) limits, or None
+    for the baseline, to {(variable, entity): {id: value}} overrides.
+    """
+    out = tmp_path / "run"
+    source = tmp_path / "source.h5"
     write_source(source, tables)
     release, _ = install_bundle(
         tmp_path, monkeypatch, "6.2.5", "2.2.1", "3.32.10", "1.0.0"
@@ -64,10 +73,15 @@ def workflow(tmp_path, monkeypatch):
             },
             tables={"person": people, "household": households},
             policyengine_bundle={"spm": {}},
+            limits=getattr(kwargs.get("reform"), "limits", None),
         )
 
     def value(fixture, name, entity, *args):
         frame = fixture.tables[entity]
+        overrides = (scenario_values or {}).get(fixture.limits, {})
+        if (name, entity) in overrides:
+            ids = frame[f"{entity}_id"]
+            return ids.map(overrides[(name, entity)]).to_numpy(dtype=float)
         return frame[name].to_numpy() if name in frame else np.ones(len(frame))
 
     us = SimpleNamespace(managed_microsimulation=inputs)
@@ -80,7 +94,11 @@ def workflow(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "_calculate", value)
     monkeypatch.setattr(runner, "_variant_reform", lambda variant: object())
     monkeypatch.setattr(
-        reform, "create_asset_limit_reform", lambda *a, **kw: object()
+        reform,
+        "create_asset_limit_reform",
+        lambda individual, couple, **kw: SimpleNamespace(
+            limits=(individual, couple)
+        ),
     )
     monkeypatch.setattr(
         runner.subprocess, "check_output", lambda *a, **kw: "fixture"

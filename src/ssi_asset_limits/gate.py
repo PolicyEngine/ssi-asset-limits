@@ -14,29 +14,42 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from io import StringIO
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from .admin_checks import (
+    REFORMS,
     SSA_WITH_SOCIAL_SECURITY,
-    LegacyFingerprint,
-    verify_run_fingerprint,
+    compute_checks,
+    legacy_checks,
+    unique_ids,
     weight_sum,
+    write_checks,
 )
 from .comparators import (
     SSA_FEDERAL_PAYMENT_RECIPIENTS_DEC_2024,
     SSA_SSI_MONTHLY_DEC_2024_LABEL,
 )
 from .microcosm_chunks import dataset_person_weights
-from .microcosm_run import SCENARIOS, _certified_release, sha256_file
+from .microcosm_run import _certified_release, sha256_file
+from .run_receipt import (
+    METADATA_FILE,
+    RECEIPT_FILE,
+    LegacyRun,
+    RunBusy,
+    VerifiedRun,
+    open_run,
+    run_lock,
+    sha256_bytes,
+)
+from .run_validation import verify_workers
+from .strict_io import load_json_bytes, read_csv
 
 # The six agreed limits. Sources supply the reference values, not the limits.
 # G1: 2026 people with positive annual SSI vs December 2024 federal payments.
@@ -174,8 +187,12 @@ def _share(measured, benchmark, tolerance, source, inclusive=True) -> dict:
 def _review(path: Path | None) -> dict:
     first = None
     if path and path.is_file():
-        with path.open() as file:
-            first = file.readline().rstrip("\r\n")
+        # A review is a first-line text verdict. Structured input must also
+        # parse unambiguously, and cannot substitute a nested verdict.
+        raw = path.read_bytes()
+        if path.suffix.lower() == ".json" or raw.lstrip().startswith(b"{"):
+            load_json_bytes(raw, str(path))
+        first = raw.decode().partition("\n")[0].rstrip("\r")
     status = "unknown"
     if first is not None:
         status = "pass" if first.startswith(VERDICTS) else "fail"
@@ -203,7 +220,9 @@ def _columns(store: pd.HDFStore, key: str, names: list[str]) -> pd.DataFrame:
     return pd.DataFrame(columns)
 
 
-def married_share_pct(frame: Path | None) -> Fraction | None:
+def married_share_pct(
+    frame: Path | None, run: VerifiedRun | None = None
+) -> Fraction | None:
     if frame is None or not frame.is_file():
         return None
     try:
@@ -211,13 +230,30 @@ def married_share_pct(frame: Path | None) -> Fraction | None:
             people = _columns(
                 store,
                 "person",
-                ["age", "A_MARITL", "person_household_id", "household_id"],
+                [
+                    "person_id",
+                    "age",
+                    "A_MARITL",
+                    "person_household_id",
+                    "household_id",
+                ],
             )
             households = _columns(
                 store, "household", ["household_id", "household_weight"]
             )
+        if run is not None:
+            for name, column, source in (
+                ("persons.csv.gz", "person_id", people),
+                ("households.csv.gz", "household_id", households),
+            ):
+                assembled = run.table(name, usecols=[column])
+                if unique_ids(assembled, column, name) != unique_ids(
+                    source, column, "certified frame"
+                ):
+                    return None
         if (
             not np.isfinite(people["age"]).all()
+            or (people["age"] < 0).any()
             or households["household_id"].isna().any()
             or households["household_id"].duplicated().any()
         ):
@@ -293,20 +329,17 @@ def _table(checks: Path | dict | None, name: str) -> dict:
     result = {}
     try:
         data = (
-            checks[name]
+            checks[Path(name).stem]
             if isinstance(checks, dict)
-            else (checks / name).read_bytes()
+            else read_csv(checks / name, dtype=str, keep_default_na=False)
         )
-        reader = csv.reader(StringIO(data.decode(), newline=""), strict=True)
-        header = next(reader, [])
-        columns = set(header)
+        columns = set(data.columns)
         if (
-            len(columns) != len(header)
+            not data.columns.is_unique
             or not required <= columns <= required | OPTIONAL_COLUMNS[name]
         ):
             return {}
-        for fields in reader:
-            row = dict(zip(header, fields, strict=True))
+        for row in data.to_dict(orient="records"):
             scenario = row.get("scenario", "current_law")
             band = row["age_band"]
             if (
@@ -336,24 +369,65 @@ def _table(checks: Path | dict | None, name: str) -> dict:
             if pct not in (_quantity(published), _quantity(float(ratio or 0))):
                 return {}
             result[key] = total, ratio
-    except (OSError, ValueError, csv.Error):
+    except (OSError, ValueError, KeyError, csv.Error):
         return {}
     return result
 
 
+def _reconcile(tables, current, erased, reporting) -> None:
+    """Check the shared denominators before using any generated measurement."""
+    bands = tuple(SSA_WITH_SOCIAL_SECURITY)
+    baseline = [("current_law", band) for band in bands]
+    reforms = [(scenario, band) for scenario in REFORMS for band in bands]
+    # Generated tables have a fixed row order. A label swap must also fail
+    # when two age bands happen to have equal weights.
+    if (
+        list(current) != baseline
+        or list(erased) != reforms
+        or list(reporting) != baseline + reforms
+    ):
+        raise ValueError("Incomplete or inconsistent scenario and age bands")
+    totals = {key: value[0] for key, value in reporting.items()}
+    if any(
+        total != totals[key]
+        for table in (current, erased)
+        for key, (total, _) in table.items()
+    ):
+        raise ValueError("Inconsistent recipient denominators")
+    for name, column in (
+        ("new_recipient_decomposition", "model_new_recipients"),
+        ("new_recipients_by_marital_status", "new_recipients"),
+    ):
+        table = tables[name].set_index(["scenario", "age_band"])
+        expected = {key: totals[key] for key in reforms}
+        if name == "new_recipients_by_marital_status":
+            for scenario in REFORMS:
+                expected[scenario, "All ages"] = sum(
+                    totals[scenario, band] for band in bands
+                )
+        if (
+            not table.index.is_unique
+            or table[column].map(_quantity).to_dict() != expected
+        ):
+            raise ValueError(f"Inconsistent recipient denominators in {name}")
+
+
 def _items(
-    checks: Path | dict | None, frame: Path | None, review: Path | None
+    checks: Path | dict | None,
+    frame: Path | None,
+    review: Path | None,
+    run: VerifiedRun | None = None,
 ):
     current = _table(checks, SOCIAL_SECURITY_TABLE)
+    erased_table = _table(checks, ERASED_TABLE)
+    reporting_table = _table(checks, REPORTING_TABLE)
+    if isinstance(checks, dict):
+        _reconcile(checks, current, erased_table, reporting_table)
     adult, _ = current.get(("current_law", "18-64"), (None, None))
     older, overlap = current.get(("current_law", "65 or older"), (None, None))
     counts = {"18-64": adult, "65+": older}
-    _, erased = _table(checks, ERASED_TABLE).get(
-        ("ten_twenty", "65 or older"), (None, None)
-    )
-    _, reporting = _table(checks, REPORTING_TABLE).get(
-        ("ten_twenty", "18-64"), (None, None)
-    )
+    _, erased = erased_table.get(("ten_twenty", "65 or older"), (None, None))
+    _, reporting = reporting_table.get(("ten_twenty", "18-64"), (None, None))
     return {
         "G1": _counts(
             counts, COUNTS, f"{SOCIAL_SECURITY_TABLE} / {COUNT_SOURCE}"
@@ -372,7 +446,7 @@ def _items(
             f"{SOCIAL_SECURITY_TABLE} / {OVERLAP_SOURCE}",
         ),
         "G4": _share(
-            married_share_pct(frame),
+            married_share_pct(frame, run),
             MARRIED_PCT,
             MARRIED_TOLERANCE_PP,
             f"Frame A_MARITL / {MARRIED_SOURCE}",
@@ -388,10 +462,10 @@ def _items(
     }
 
 
-def _baseline_problem(
-    provenance: dict, diagnostics: dict, inputs: dict
-) -> str:
+def _baseline_problem(run: VerifiedRun) -> str:
     """Require the certified US default and one worker per scenario."""
+    provenance = run.metadata["provenance"]
+    diagnostics = run.metadata["diagnostics"]
     if not provenance.get("dataset_sha256"):
         return "The run records no dataset SHA-256."
     if (
@@ -420,43 +494,13 @@ def _baseline_problem(
     for key, value in expected.items():
         if provenance.get(key) != value:
             return f"Run {key} disagrees with the certified US bundle."
-    pending = {
-        (path, scenario)
-        for path in diagnostics["chunk_paths"]
-        for scenario in SCENARIOS
-    }
-    workers = diagnostics.get("workers")
-    if not isinstance(workers, list):
-        return "Missing scenario receipts."
-    # The published 6.2.5 run predates worker bundle and variant fields.
-    # Never fill in a missing field on an otherwise modern set of receipts.
-    legacy = (
-        release.bundle_id == "us-6.2.5"
-        and "variant" not in diagnostics
-        and all(
-            isinstance(worker, dict)
-            and "bundle_id" not in worker
-            and "variant" not in worker
-            for worker in workers
-        )
-    )
-    for worker in workers:
-        if not isinstance(worker, dict):
-            return "Invalid scenario receipt."
-        chunk, scenario = worker.get("chunk"), worker.get("scenario")
-        if (
-            not isinstance(chunk, str)
-            or scenario not in SCENARIOS
-            or (chunk, scenario) not in pending
-            or worker.get("chunk_sha256")
-            != inputs[f"chunk:{Path(chunk).name}"]
-            or worker.get("variant") is not None
-            or worker.get("variant_source_sha256") is not None
-            or (not legacy and worker.get("bundle_id") != release.bundle_id)
-        ):
-            return "Inconsistent chunk or scenario receipt."
-        pending.remove((chunk, scenario))
-    return "Missing scenario receipts." if pending else ""
+    try:
+        bundle = verify_workers(run)
+    except ValueError as error:
+        return str(error)
+    if bundle != (release.bundle_id, release.source_sha256):
+        return "Manifest SHA-256 disagrees with the certified US bundle."
+    return ""
 
 
 def _run_frame(
@@ -464,7 +508,10 @@ def _run_frame(
 ) -> tuple[Path | None, str]:
     """Only project G4 columns once we know this is the run's frame."""
     if frame is None or not frame.is_file():
-        return None, ""
+        return None, (
+            " No frame available. Cannot verify population coverage. "
+            "G4 is unknown and approval is impossible."
+        )
     if not digest:
         return None, " G4 is unknown. The run records no dataset SHA-256."
     if sha256_file(frame) != digest:
@@ -472,26 +519,37 @@ def _run_frame(
     return frame, ""
 
 
-def evaluate_gate(
+def _run_report(
     run_dir: Path,
-    checks_dir: Path,
-    frame: Path | None = None,
-    review: Path | None = None,
+    run: VerifiedRun | None,
+    frame: Path | None,
+    review: Path | None,
+    out_dir: Path | None,
 ) -> dict:
-    path = run_dir / "run_metadata.json"
-    raw = path.read_bytes() if path.is_file() else b"{}"
-    metadata = json.loads(raw)
-    if not isinstance(metadata, dict):
-        raise ValueError("Invalid run metadata")
-    provenance = metadata.get("provenance")
-    if not isinstance(provenance, dict):
-        provenance = {}
-    digest = provenance.get("dataset_sha256")
+    if run is None:
+        raw = (run_dir / METADATA_FILE).read_bytes()
+        metadata = load_json_bytes(raw, METADATA_FILE)
+        if not isinstance(metadata, dict) or not isinstance(
+            metadata.get("provenance"), dict
+        ):
+            raise ValueError("Invalid legacy run metadata")
+        tables = legacy_checks(run_dir, metadata)
+        note = "Unverified legacy run. Rerun to produce run_receipt.json."
+    else:
+        raw = run.data[METADATA_FILE]
+        metadata = run.metadata
+        problem = _baseline_problem(run)
+        if problem:
+            tables = frame = None
+            note = problem
+        else:
+            tables = compute_checks(run)
+            note = "Verified run and worker receipts. Recomputed the checks."
+    provenance = metadata["provenance"]
     identity = {
         "directory": str(run_dir),
-        "metadata_sha256": hashlib.sha256(raw).hexdigest()
-        if path.is_file()
-        else None,
+        "metadata_sha256": sha256_bytes(raw),
+        "receipt_sha256": sha256_file(run_dir / RECEIPT_FILE) if run else None,
         **{
             key: provenance.get(key)
             for key in (
@@ -503,48 +561,51 @@ def evaluate_gate(
             )
         },
     }
-    legacy = False
-    try:
-        checks, inputs = verify_run_fingerprint(checks_dir, run_dir)
-    except LegacyFingerprint:
-        note = "Unverified archive. Regenerate checks to verify the tables."
-        checks = checks_dir
-        legacy = True
-    except FileNotFoundError as error:
-        note = f"Cannot verify checks. Missing {error.filename}."
-        checks = None
-    else:
-        if identity["metadata_sha256"] != inputs["run_metadata.json"]:
-            raise ValueError("Run metadata changed during verification")
-        problem = _baseline_problem(
-            provenance, metadata["diagnostics"], inputs
-        )
-        if problem:
-            note = problem
-            checks = frame = None
-        else:
-            note = (
-                "Verified the run inputs, scenario receipts and check tables."
-            )
-    frame, frame_note = _run_frame(digest, frame)
-    items = _items(checks, frame, review)
-    if legacy:
-        # Keep diagnostic readings visible without issuing any verdicts.
+    if tables is not None:
+        frame, frame_note = _run_frame(identity["dataset_sha256"], frame)
+        note += frame_note
+    items = _items(tables, frame, review, run)
+    if frame is not None and items["G4"]["status"] == "unknown":
+        note += " Could not verify frame population coverage or G4 inputs."
+    if run is None:
         for item in items.values():
             item["status"] = "unknown"
         items["G1"]["by_age"] = dict.fromkeys(COUNTS, "unknown")
+    if out_dir is not None and tables is not None:
+        write_checks(tables, out_dir)
     return {
         "mode": "gate",
         "passed": gate_passes(items),
         "run": identity,
         "items": items,
-        "note": note + frame_note,
+        "note": note,
     }
+
+
+def evaluate_gate(
+    run_dir: Path,
+    frame: Path | None = None,
+    review: Path | None = None,
+    *,
+    out_dir: Path | None = None,
+) -> dict:
+    try:
+        with open_run(run_dir) as run:
+            return _run_report(run_dir, run, frame, review, out_dir)
+    except LegacyRun:
+        # open_run releases its lock when no receipt exists. Reacquire it
+        # before any diagnostic reads. This path can never return approval.
+        with run_lock(run_dir, exclusive=False):
+            return _run_report(run_dir, None, frame, review, out_dir)
 
 
 def _diagnostic(directory: Path, name: str, *, take_up=False) -> dict:
     try:
-        data = json.loads((directory / name).read_text(), parse_float=Decimal)
+        raw = (directory / name).read_bytes()
+        # Validate once with the shared reader, then recover decimal digits
+        # from those same bytes for comparisons at the inclusive limits.
+        load_json_bytes(raw, name)
+        data = json.loads(raw, parse_float=Decimal)
     except (OSError, ValueError, InvalidOperation):
         return {}
     if not isinstance(data, dict):
@@ -558,6 +619,47 @@ def _diagnostic(directory: Path, name: str, *, take_up=False) -> dict:
         # An unavailable file still identifies a mixed set of releases.
         return {"release_id": release} if release else {}
     return data
+
+
+def _same_total(total, parts) -> bool:
+    # Components and totals can be rounded independently in a release.
+    return abs(total - sum(parts)) <= total / 10**15
+
+
+def _age_bands(diagnostic: dict, *, take_up=False) -> dict:
+    bounds = {"under_18": (0, 17), "18_64": (18, 64), "65_plus": (65, None)}
+    rows = diagnostic.get("age_bands")
+    if not isinstance(rows, list):
+        return {}
+    bands = {}
+    selected = []
+    for row in rows:
+        label = row.get("age_band") if isinstance(row, dict) else None
+        if not isinstance(label, str) or label not in bounds or label in bands:
+            return {}
+        lower, upper = bounds[label]
+        if (
+            isinstance(row.get("minimum_age"), bool)
+            or row.get("minimum_age", lower) != lower
+            or row.get("maximum_age", upper) != upper
+        ):
+            return {}
+        bands[label] = row
+        if take_up:
+            weight = _quantity(row.get("selected_recipient_weight"))
+            floor = _quantity(row.get("reporter_candidate_floor", 0))
+            capacity = _quantity(row.get("candidate_capacity", weight))
+            if (
+                None in (weight, floor, capacity)
+                or not floor <= weight <= capacity
+            ):
+                return {}
+            selected.append(weight)
+    if take_up and "selected_recipient_weight_total" in diagnostic:
+        total = _quantity(diagnostic["selected_recipient_weight_total"])
+        if total is None or not _same_total(total, selected):
+            return {}
+    return bands
 
 
 def _percent(row: dict, key: str) -> float | None:
@@ -578,30 +680,55 @@ def _checked_percentage(row, numerator, denominator):
     return pct
 
 
-def _married_percentage(group, married):
+def _marital_shares(group: dict) -> dict:
     total = _quantity(group.get("weighted_people"))
     unknown = _quantity(group.get("weighted_people_unknown_status", 0))
-    if not total or unknown != 0 or not married:
-        return None
+    if (
+        not total
+        or unknown != 0
+        or not isinstance(group.get("statuses"), list)
+    ):
+        return {}
     # The v1 holdout gives the denominator and a partition of shares,
     # without a separate numerator for each marital status.
     shares = {}
     for row in group["statuses"]:
         if not isinstance(row, dict):
-            return None
+            return {}
         label = row.get("status")
         if not isinstance(label, str) or not label or label in shares:
-            return None
+            return {}
         pct = (
             _checked_percentage(row, row["weighted_people"], total)
             if "weighted_people" in row
             else _ratio(row.get("share"), 1)
         )
         if pct is None:
-            return None
+            return {}
         shares[label] = pct
-    if not math.isclose(math.fsum(shares.values()), 100, rel_tol=1e-15):
+    return shares if _same_total(100, shares.values()) else {}
+
+
+def _married_percentage(groups, all_sexes):
+    shares = _marital_shares(all_sexes)
+    if "married" not in shares:
         return None
+    if len(groups) == 1:
+        return shares["married"]
+    # Where the release breaks the population down by sex, both the total
+    # and the people in each marital status must add up to the all-sex row.
+    parts = [_one(groups, sex=sex) for sex in ("male", "female")]
+    splits = [_marital_shares(group) for group in parts]
+    if len(groups) != 3 or any(s.keys() != shares.keys() for s in splits):
+        return None
+    total = _quantity(all_sexes["weighted_people"])
+    weights = [_quantity(group["weighted_people"]) for group in parts]
+    if not _same_total(total, weights):
+        return None
+    for label, pct in shares.items():
+        counts = (w * s[label] for w, s in zip(weights, splits))
+        if not _same_total(total * pct, counts):
+            return None
     return shares["married"]
 
 
@@ -635,10 +762,10 @@ def release_preview(directory: Path) -> dict:
         selection = overlap = population = {}
     else:
         release_id = next(iter(releases), directory.name)
-    bands = selection.get("age_bands", [])
+    bands = _age_bands(selection, take_up=True)
     selected = {
-        "18-64": _one(bands, age_band="18_64"),
-        "65+": _one(bands, age_band="65_plus"),
+        "18-64": bands.get("18_64", {}),
+        "65+": bands.get("65_plus", {}),
     }
     counts = _counts(
         {
@@ -659,13 +786,14 @@ def release_preview(directory: Path) -> dict:
     marital = population.get("marital_status_65_plus")
     if not isinstance(marital, dict):
         marital = {}
-    all_sexes = _one(marital.get("by_sex", []), sex="all")
+    groups = marital.get("by_sex", [])
+    all_sexes = _one(groups, sex="all")
     benchmark = marital.get("benchmark")
     reference = (
         benchmark.get("source") if isinstance(benchmark, dict) else None
     ) or "its ACS benchmark"
     period = overlap.get("period", "the release year")
-    older = _one(overlap.get("age_bands", []), age_band="65_plus")
+    older = _age_bands(overlap).get("65_plus", {})
     married = _one(all_sexes.get("statuses", []), status="married")
     items = {
         "G1": counts,
@@ -685,7 +813,7 @@ def release_preview(directory: Path) -> dict:
             "simulated 2026 SSI.",
         ),
         "G4": _preview_share(
-            _married_percentage(all_sexes, married),
+            _married_percentage(groups, all_sexes),
             MARRIED_PCT,
             MARRIED_TOLERANCE_PP,
             f"{structure} / {MARRIED_SOURCE}",
@@ -773,7 +901,6 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Inspect archived check tables without a run. Cannot pass.",
     )
-    parser.add_argument("--checks-dir", type=Path)
     parser.add_argument("--frame", type=Path)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--out-dir", type=Path)
@@ -783,16 +910,16 @@ def main(argv: list[str] | None = None) -> int:
         for name in ("gate.json", "gate.md"):
             (args.out_dir / name).unlink(missing_ok=True)
     if args.run_dir:
-        if not args.checks_dir or not args.out_dir:
-            parser.error("RUN_DIR requires --checks-dir and --out-dir")
+        if not args.out_dir:
+            parser.error("RUN_DIR requires --out-dir")
         try:
             report = evaluate_gate(
-                args.run_dir, args.checks_dir, args.frame, args.review
+                args.run_dir, args.frame, args.review, out_dir=args.out_dir
             )
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RunBusy, csv.Error) as error:
             parser.error(str(error))
-    elif args.checks_dir or args.review:
-        parser.error("--checks-dir and --review require RUN_DIR")
+    elif args.review:
+        parser.error("--review requires RUN_DIR")
     elif args.release_holdouts:
         if args.frame:
             parser.error(
@@ -806,7 +933,6 @@ def main(argv: list[str] | None = None) -> int:
             "items": _items(args.archived_checks, args.frame, None),
             "note": (
                 f"Unverified tables from {args.archived_checks}. "
-                "Verifying the fingerprint requires the original run files. "
                 "This report cannot approve a run."
             ),
         }

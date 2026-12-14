@@ -17,7 +17,7 @@ from ssi_asset_limits.microcosm_run import (
     write_run_metadata,
 )
 from ssi_asset_limits.publish import publish
-from ssi_asset_limits.run_receipt import code_digest
+from ssi_asset_limits.run_receipt import LegacyRun, code_digest
 
 SCENARIOS = ("baseline", "ten_twenty", "no_limit")
 DIAGNOSTIC_VARIABLES = (
@@ -144,7 +144,8 @@ def provenance():
     }
 
 
-def test_run_schema_and_publisher_round_trip(tmp_path):
+def test_run_schema_and_receiptless_publish_refused(tmp_path):
+    """The summary of a receipted run is checked in test_publish."""
     persons, households, diagnostics = run_frames()
     validate_run_frames(persons, households, diagnostics)
     persons.to_csv(tmp_path / "persons.csv.gz", index=False)
@@ -160,18 +161,9 @@ def test_run_schema_and_publisher_round_trip(tmp_path):
     assert set(metadata) == {"provenance", "diagnostics"}
     assert set(metadata["provenance"]) == PROVENANCE_FIELDS
     assert metadata["diagnostics"]["chunk_count"] == 1
-    published = publish(tmp_path, tmp_path / "public")
-    assert published["provenance"] == {
-        key: value
-        for key, value in provenance().items()
-        if key != "method_note"
-    }
-    assert published["baseline"]["total_recipients"] == 20
-    assert published["baseline"]["total_federal_ssi"] == 120_000
-    for scenario in published["scenarios"]:
-        metrics = {row["metric"]: row["value"] for row in scenario["summary"]}
-        assert metrics["new_recipients"] == 20
-        assert metrics["annual_ssi_cost"] == 80_000
+    with pytest.raises(LegacyRun):
+        publish(tmp_path, tmp_path / "public")
+    assert not (tmp_path / "public").exists()
 
 
 @pytest.mark.parametrize(

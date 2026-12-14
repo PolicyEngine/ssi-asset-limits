@@ -14,6 +14,10 @@ The repository has two parts:
 
 ## Reproduce the published numbers
 
+The published figures came from a legacy run without `run_receipt.json`.
+The next publication needs a fresh run and fresh sensitivities under the
+receipt-writing code. Regenerating the admin tables cannot verify an old run.
+
 Each step writes into a fresh directory; the runner refuses a directory that
 already holds a finished run (`results/microcosm-625-spm0915` keeps the
 published run's metadata and checks, so do not reuse it).
@@ -27,7 +31,6 @@ uv run ssi-asset-limits-admin-checks $RUN/certified --out-dir $RUN/admin-checks
 uv run python scripts/ss_restore_sensitivity.py $RUN/certified $RUN/ss-restored
 uv run ssi-asset-limits-run --variant resource_deeming --out-dir $RUN/resource-deeming
 uv run ssi-asset-limits-publish $RUN/certified --out-dir public/data \
-  --checks-dir $RUN/admin-checks \
   --sensitivity $RUN/ss-restored --sensitivity $RUN/resource-deeming
 ```
 
@@ -54,17 +57,23 @@ The run excludes health benefits from household income, so no published
 output depends on other households and batching gives the same answer as a
 single run. Each worker is admitted with 18 GB of memory.
 
-`ssi-asset-limits-admin-checks` compares the run's current-law caseload with
-SSA tables it is not targeted to, and records the hashes of the run tables
-and household chunks it read; `ssi-asset-limits-publish` refuses check tables
-whose hashes do not match the run it publishes. The two sensitivity runs are
-shown beside the estimate and are never published as it: the publisher
-refuses a variant run as its main input, and refuses a sensitivity run whose
-dataset, model, people or per-person weights differ from the published run's,
-or a spliced rerun that changes more households than it reran.
+The admin checks, gate and publisher verify the finished run's receipt
+under a shared lock. It covers the run metadata, the three assembled tables
+and every input chunk. Each tool computes its own checks from those inputs.
 
-`ssi-asset-limits-publish` turns the run into the app's data; every figure is
-a weighted sum over that run, with nothing scaled from other runs.
+`ssi-asset-limits-admin-checks` compares the current-law caseload with SSA
+tables held out of targeting. This optional step writes ten CSVs, the
+analysis code state and the receipt digest in `run_receipt.sha256` for
+inspection. Neither the gate nor the publisher needs this directory.
+
+`ssi-asset-limits-publish` computes weighted results and the displayed
+checks from the verified run. It records the receipt digest for the estimate
+and for each sensitivity it shows alongside it. It refuses legacy runs and
+checks the variant, worker receipts, dataset, model, people and per-person
+weights of each sensitivity. A spliced rerun can change people only in the
+households it reran. Use `--allow-variant` only to inspect a sensitivity in
+a separate output directory. A standalone restoration omits the held-out
+tables because its repaired chunk covers only the rerun households.
 
 ### Check a new estimate before sharing it
 
@@ -78,22 +87,27 @@ ssi-asset-limits-gate --release-holdouts "$RELEASE_DIR"
 ```
 
 The preview explains how each measure differs from the gate. Mixed release
-IDs, unavailable results and inconsistent counts make measurements unknown.
+IDs or unavailable diagnostics make affected readings unknown. Where
+supplied, it checks the selected recipient total, candidate bounds, age
+bounds, Social Security overlap counts and the population and marital shares
+by sex. The release's targets and benchmarks are shown for context.
 A preview can exit zero with `passed: null` and cannot approve a run.
 
-After the rerun and admin checks, use the same certified bundle, the
+After the rerun, use the same certified bundle, the
 original population H5 and the independent review file.
 
 ```bash
-ssi-asset-limits-gate "$RUN/certified" --checks-dir "$RUN/admin-checks" \
+ssi-asset-limits-gate "$RUN/certified" \
   --frame "$FRAME_H5" --review "$REVIEW_FILE" --out-dir "$RUN/gate"
 ```
 
-The gate checks the 2026 baseline and both reforms for every chunk. It
-rejects sensitivity runs and checks the frame against the certified bundle
-and both recorded dataset hashes. The gate and publisher verify the person
-files, chunks, run metadata and every generated check CSV against the
-fingerprint written last by `ssi-asset-limits-admin-checks`.
+The gate requires a worker receipt for the 2026 baseline and both reforms
+on every chunk. It checks the installed bundle manifest, prepared chunk
+hashes and workers' code digests, and rejects sensitivity runs. The frame's
+SHA-256 must match the certified bundle and both recorded dataset hashes.
+The person and household ID sets must each match the frame. Without the
+frame the gate cannot verify coverage, so G4 is unknown and approval is
+impossible.
 
 Only a **run** with all six items passing exits zero with `passed: true`.
 G1, G3 and G4 include both limits. G2 and G5 use the `ten_twenty` reform
@@ -103,10 +117,12 @@ either side. The first review line must start with `VERDICT: APPROVE` or
 `VERDICT: SHIP`. An unknown item blocks approval.
 
 The command clears earlier `gate.json` and `gate.md` reports before checking
-the inputs. New reports identify the run and its metadata hash. If a hash
-differs, verification stops without writing an approval. A legacy
-fingerprint without table hashes leaves the readings visible and the run's
-items unknown. Regenerate the admin checks to verify such a run.
+the inputs. It reconciles recipient counts across the recomputed tables by
+scenario and age band and writes those CSVs beside its reports. The JSON
+identifies the run and records the metadata and receipt hashes. A file that
+differs from the receipt stops verification. For a legacy run with no
+receipt, the gate can show readings, marks every item `unknown` and exits
+nonzero.
 
 To inspect the committed tables without the original person files or
 chunks, use `ssi-asset-limits-gate --archived-checks results/admin-checks`.

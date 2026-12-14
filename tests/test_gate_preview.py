@@ -66,6 +66,67 @@ def test_preview_valid_measurements_still_cannot_approve(tmp_path, holdouts):
 
 
 @pytest.mark.parametrize("key", FILES)
+def test_preview_duplicate_json_key(tmp_path, holdouts, key):
+    doc = json.dumps(holdouts[key])
+    (tmp_path / FILES[key]).write_text(
+        '{"variant":"resource_deeming","variant":null,' + doc[1:]
+    )
+    items = gate.release_preview(tmp_path)["items"]
+    assert items[key]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("total", "capacity"),
+    [(0, 0), (0, 4_000_000), (6_287_921, 0), (6_287_921, None)],
+)
+def test_preview_selected_total_and_capacity(
+    tmp_path, holdouts, total, capacity
+):
+    take_up = holdouts["G1"]
+    take_up["selected_recipient_weight_total"] = total
+    take_up["age_bands"][0]["candidate_capacity"] = capacity
+    assert preview(tmp_path, holdouts)["G1"]["status"] == "unknown"
+
+
+def test_preview_selection_within_candidate_bounds(tmp_path, holdouts):
+    adult = holdouts["G1"]["age_bands"][0]
+    adult.update(
+        reporter_candidate_floor=3_905_779, candidate_capacity=3_905_779
+    )
+    assert preview(tmp_path, holdouts)["G1"]["status"] == "pass"
+    adult.update(
+        reporter_candidate_floor=3_905_780, candidate_capacity=4_000_000
+    )
+    assert preview(tmp_path, holdouts)["G1"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("key", ["G1", "G3"])
+def test_preview_conflicting_age_bounds(tmp_path, holdouts, key):
+    older = holdouts[key]["age_bands"][-1]
+    assert older["age_band"] == "65_plus"
+    older.update(minimum_age=18, maximum_age=64)
+    assert preview(tmp_path, holdouts)[key]["status"] == "unknown"
+
+
+def test_preview_population_partitions(tmp_path, holdouts):
+    groups = holdouts["G4"]["marital_status_65_plus"]["by_sex"]
+    groups.extend(
+        [
+            dict(groups[0], sex="male", weighted_people=29_000_000),
+            dict(groups[0], sex="female", weighted_people=32_200_000),
+        ]
+    )
+    assert preview(tmp_path, holdouts)["G4"]["status"] == "unknown"
+    groups[0]["weighted_people"] = 61_200_000
+    assert preview(tmp_path, holdouts)["G4"]["status"] == "pass"
+    groups[1]["statuses"] = [
+        {"status": "married", "share": 0.6},
+        {"status": "widowed", "share": 0.4},
+    ]
+    assert preview(tmp_path, holdouts)["G4"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize("key", FILES)
 def test_preview_mixed_release_ids(tmp_path, holdouts, key):
     holdouts[key]["release_id"] = "b"
     items = preview(tmp_path, holdouts)

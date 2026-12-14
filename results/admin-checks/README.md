@@ -1,10 +1,13 @@
 # Held-out checks against SSA administrative data
 
-Written by `ssi-asset-limits-admin-checks <run> --out-dir results/admin-checks`
-from the certified run (policyengine.py 6.2.5, policyengine-us 2.2.1,
-Microcosm `populace_us_2024` build `populace-us-2024-spm-20260915`).
-`run_fingerprint.json` records the SHA-256 of the run tables and household
-chunks read; the publisher checks it against the run it publishes.
+Written by `ssi-asset-limits-admin-checks` from the published run
+(policyengine.py 6.2.5, policyengine-us 2.2.1, Microcosm `populace_us_2024`
+build `populace-us-2024-spm-20260915`) at 6ddc366. They are an archive: that
+run has no `run_receipt.json`, so today's admin checks, gate and publisher
+refuse to treat it as verified and recompute their tables from a receipted
+run instead. `ssi-asset-limits-gate --archived-checks results/admin-checks`
+still reads these tables, and can never pass. `run_fingerprint.json` comes
+from the earlier fingerprint scheme, which nothing checks any more.
 `code_state.json` records the commit of the code that wrote the tables. The frame's claiming flags
 are set so December 2024 recipients match SSA's counts for ages 18 to 64 and
 65 and over (the child band is not reached); none of the comparisons below
