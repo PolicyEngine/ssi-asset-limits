@@ -110,6 +110,26 @@ chunks, use `ssi-asset-limits-gate --archived-checks results/admin-checks`.
 This separate diagnostic mode shows how the readings compare with the
 limits. The report is unverified and always exits with a failure.
 
+### What the gate defends against
+
+The gate, the admin checks and the publisher catch honest mistakes in
+producing a run, not tampering. They must catch:
+
+- a wrong, mixed or uncertified bundle;
+- stale, partial or interrupted files, including a later partial rerun that
+  overwrites one table;
+- a resume that mixes code revisions, bundles or chunks;
+- two processes writing one run;
+- arithmetic that moves a value across a limit;
+- malformed, repeated or out-of-range data;
+- a run that leaves out part of the certified population;
+- schema changes in the frame.
+
+They cannot catch someone who edits a run's files and rewrites its receipt
+(`run_receipt.json`) to match, because a check that reads only local files
+cannot tell that from a real run. The defences against that are review and
+the receipt digest committed with the published results.
+
 ### Current certified bundle
 
 The published run used policyengine.py 6.2.5 (policyengine-core 3.32.10).
