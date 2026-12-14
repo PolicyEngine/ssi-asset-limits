@@ -12,6 +12,9 @@ population would give. The restored amount goes to the retirement component
 at 62 and over and to the disability component below 62; SSI counts every
 component the same way, so the split does not change SSI.
 
+If no household is affected, the restoration sensitivity is omitted. The
+script exits successfully without writing a candidate or run receipt.
+
 This is a diagnostic. The repaired population is not recalibrated, so its
 current-law SSI caseload no longer matches SSA's, and it is never published
 as the estimate.
@@ -21,7 +24,6 @@ as the estimate.
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -29,7 +31,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from ssi_asset_limits.microcosm_chunks import ENTITIES, _subset_extra_table
+from ssi_asset_limits.microcosm_chunks import (
+    ENTITIES,
+    NESTED_ENTITIES,
+    _subset_extra_table,
+    person_entity_id_column,
+)
 from ssi_asset_limits.microcosm_run import (
     SCENARIOS,
     _certified_release,
@@ -37,11 +44,21 @@ from ssi_asset_limits.microcosm_run import (
     _merge_scenarios,
     _read_marker,
     chunks_match,
+    require_current_code,
+    run_writer,
     sha256_file,
     verified_bundle,
     verify_candidate,
+    worker_matches_code_and_path,
     write_marker,
     write_run_metadata,
+    write_tables,
+)
+from ssi_asset_limits.run_receipt import (
+    RESTORE,
+    VerifiedRun,
+    open_run,
+    write_receipt,
 )
 
 CANDIDATE = Path("chunks/affected_households_repaired.h5")
@@ -57,7 +74,9 @@ COMPONENTS = [
 def affected_households(person: pd.DataFrame) -> set:
     modeled = person[COMPONENTS].sum(axis=1)
     erased = (person["SS_VAL"] > 0) & (modeled <= 0)
-    return set(person.loc[erased, "person_household_id"])
+    return set(
+        person.loc[erased, person_entity_id_column(person, "household")]
+    )
 
 
 def restore(person: pd.DataFrame) -> pd.DataFrame:
@@ -74,8 +93,8 @@ def restore(person: pd.DataFrame) -> pd.DataFrame:
     return person
 
 
-def build_candidate(chunk_paths: list[str], destination: Path) -> dict:
-    """Write one H5 holding only the affected households, repaired."""
+def build_candidate(chunk_paths: list[str], destination: Path) -> dict | None:
+    """Write the repaired households, or return None if there are none."""
 
     collected: dict[str, list] = {}
     restored_rows = 0
@@ -86,7 +105,9 @@ def build_candidate(chunk_paths: list[str], destination: Path) -> dict:
         households = affected_households(person)
         if not households:
             continue
-        keep = person["person_household_id"].isin(households)
+        keep = person[person_entity_id_column(person, "household")].isin(
+            households
+        )
         repaired = restore(person.loc[keep])
         restored_rows += int(
             (
@@ -97,10 +118,12 @@ def build_candidate(chunk_paths: list[str], destination: Path) -> dict:
         selected = {
             "person": set(repaired["person_id"]),
             "household": households,
-            "marital_unit": set(repaired["person_marital_unit_id"]),
-            "tax_unit": set(repaired["person_tax_unit_id"]),
-            "spm_unit": set(repaired["person_spm_unit_id"]),
-            "family": set(repaired["person_family_id"]),
+            **{
+                entity: set(
+                    repaired[person_entity_id_column(repaired, entity)]
+                )
+                for entity in NESTED_ENTITIES
+            },
         }
         for key, value in tables.items():
             entity = key.strip("/")
@@ -115,6 +138,8 @@ def build_candidate(chunk_paths: list[str], destination: Path) -> dict:
             else:
                 subset = _subset_extra_table(value, selected)
             collected.setdefault(key, []).append(subset)
+    if not collected:
+        return None
     destination.parent.mkdir(parents=True, exist_ok=True)
     with pd.HDFStore(destination, "w", complevel=1, complib="zlib") as out:
         for key, parts in collected.items():
@@ -165,7 +190,9 @@ def run_scenarios(
     for scenario in SCENARIOS:
         destination = out_dir / "workers" / scenario
         path = destination / "receipt.json"
-        if run_missing and not path.exists():
+        if run_missing and not worker_matches_code_and_path(
+            _read_marker(path), candidate
+        ):
             _run_scenario(candidate, scenario, destination)
         receipt = _finished(
             destination,
@@ -192,69 +219,92 @@ def run_scenarios(
     return summary, workers
 
 
-def splice(
-    certified: Path,
-    metadata: dict,
-    out_dir: Path,
-    *,
-    run_missing: bool = False,
-) -> None:
-    """Replace affected households only after checking all three scenarios."""
-    if (out_dir / "run_metadata.json").exists():
-        raise ValueError("out-dir already contains a completed run")
-    run_scenarios(metadata, out_dir, run_missing=run_missing)
-    workers = out_dir / "workers"
+def _splice_tables(
+    certified: VerifiedRun, out_dir: Path, workers: list[dict]
+) -> dict[str, float]:
+    tables = {}
     for name, identifier in (
         ("persons", "person_id"),
         ("households", "household_id"),
         ("persons_diagnostics", "person_id"),
     ):
-        base = pd.read_csv(certified / f"{name}.csv.gz")
-        repaired = _merge_scenarios(workers, name, identifier)
+        base = certified.table(f"{name}.csv.gz")
+        repaired = _merge_scenarios(
+            out_dir / "workers", name, identifier, workers
+        )
         replaced = base[identifier].isin(repaired[identifier])
         if replaced.sum() != len(repaired):
             raise ValueError(f"{name}: repaired ids do not match the run")
-        spliced = pd.concat(
+        tables[name] = pd.concat(
             [base.loc[~replaced], repaired[base.columns]], ignore_index=True
         )
-        spliced.to_csv(out_dir / f"{name}.csv.gz", index=False)
+    return write_tables(out_dir, tables)
 
 
 def main() -> None:
-    certified, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    metadata = json.loads((certified / "run_metadata.json").read_text())
-    if (out_dir / "run_metadata.json").exists():
-        raise ValueError("out-dir already contains a completed run")
+    splice(
+        Path(sys.argv[1]).resolve(),
+        Path(sys.argv[2]).resolve(),
+        run_missing=True,
+    )
+
+
+def splice(
+    certified: Path, out_dir: Path, *, run_missing: bool = False
+) -> None:
+    """Hold both locks through the last read of the certified chunks."""
+    with run_writer(out_dir), open_run(certified) as base:
+        if not _prepare_candidate(base, out_dir):
+            print("No affected households. Omitting restoration sensitivity.")
+            return
+        candidate, workers = run_scenarios(
+            base.metadata, out_dir, run_missing=run_missing
+        )
+        require_current_code([base.receipt, *workers])
+        totals = _splice_tables(base, out_dir, workers)
+        _write_metadata(base, out_dir, candidate, workers, totals)
+        write_receipt(out_dir)
+
+
+def _prepare_candidate(base: VerifiedRun, out_dir: Path) -> bool:
+    metadata = base.metadata
     diagnostics = metadata["diagnostics"]
     if diagnostics.get("variant") is not None:
         raise ValueError("Expected a certified run, got a sensitivity")
+    require_current_code([base.receipt])
     release = _certified_release()
     if verified_bundle(metadata) != (release.bundle_id, release.source_sha256):
         raise ValueError("Installed bundle differs from the certified run")
     source_sha256 = metadata["provenance"]["dataset_sha256"]
     if diagnostics.get("source_sha256") != source_sha256:
         raise ValueError("Certified source does not match provenance")
+    if not chunks_match(diagnostics):
+        raise ValueError("Certified source chunks failed verification")
     candidate = out_dir / CANDIDATE
     if not candidate.exists():
-        if not chunks_match(diagnostics):
-            raise ValueError("Certified source chunks failed verification")
         marker = out_dir / "candidate.json"
         marker.unlink(missing_ok=True)
         summary = build_candidate(diagnostics["chunk_paths"], candidate)
+        if summary is None:
+            return False
         summary.update(
             source_sha256=source_sha256,
             bundle_manifest_sha256=release.source_sha256,
         )
         write_marker(marker, summary)
-    splice(certified, metadata, out_dir, run_missing=True)
-    write_metadata(certified, metadata, out_dir)
+    return True
 
 
-def write_metadata(certified: Path, metadata: dict, out_dir: Path) -> None:
+def _write_metadata(
+    certified: VerifiedRun,
+    out_dir: Path,
+    candidate: dict,
+    workers: list[dict],
+    totals: dict[str, float],
+) -> None:
     """Describe this rerun, not the certified run it was spliced into."""
 
-    candidate, workers = run_scenarios(metadata, out_dir)
+    metadata = certified.metadata
     provenance = dict(metadata["provenance"])
     provenance["generated_at"] = max(r["finished_at"] for r in workers)
     provenance["code_commit"] = workers[0]["code_commit"]
@@ -280,22 +330,15 @@ def write_metadata(certified: Path, metadata: dict, out_dir: Path) -> None:
     # repaired households are in the candidate file.
     diagnostics["certified_chunk_paths"] = certified_diagnostics["chunk_paths"]
     diagnostics["repaired_chunk"] = str(out_dir / CANDIDATE)
-    diagnostics["variant"] = "restore_cps_social_security"
+    diagnostics["variant"] = RESTORE
     diagnostics["candidate"] = candidate
     diagnostics["spliced_into"] = {
-        "run": str(certified),
+        "run": str(certified.directory),
         "code_commit": metadata["provenance"]["code_commit"],
         "generated_at": metadata["provenance"]["generated_at"],
     }
     diagnostics["workers"] = workers
-    diagnostics["output_weight_totals"] = {
-        entity: float(
-            pd.read_csv(
-                out_dir / f"{entity}s.csv.gz", usecols=[f"{entity}_weight"]
-            )[f"{entity}_weight"].sum()
-        )
-        for entity in ("person", "household")
-    }
+    diagnostics["output_weight_totals"] = totals
     write_run_metadata(out_dir, provenance, diagnostics)
 
 

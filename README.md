@@ -42,14 +42,17 @@ argument. The runner refuses to apply the backport twice.
 
 The runner writes person and household tables for current law and both
 reforms in 2026. It runs one process per scenario per batch of households.
-On resume, it checks chunk and table hashes and verifies each worker's
-bundle ID and manifest hash. It rebuilds unverified batches and reruns
-workers whose receipts fail these checks.
-Every unit PolicyEngine computes
-(marital unit, tax unit, SPM unit, family) sits inside one household, and no
-published output depends on other households under the run's settings, which
-leave health benefits out of household income; so batching gives the same
-answer as a single run. Each worker is admitted with 18 GB of memory.
+On resume, it checks each worker's code digest, bundle ID, manifest hash,
+chunk path and hash, and table hashes. It keeps unchanged batches when
+repairing a partition and reruns workers that fail verification. The runner
+and the Social Security restoration script each lock their output directory
+and write `run_receipt.json` last. The receipt covers the three assembled
+tables, run metadata and input chunks. The restoration requires a receipted
+certified run. If no household needs restoration, omit that sensitivity.
+Every marital unit, tax unit, SPM unit and family sits inside one household.
+The run excludes health benefits from household income, so no published
+output depends on other households and batching gives the same answer as a
+single run. Each worker is admitted with 18 GB of memory.
 
 `ssi-asset-limits-admin-checks` compares the run's current-law caseload with
 SSA tables it is not targeted to, and records the hashes of the run tables

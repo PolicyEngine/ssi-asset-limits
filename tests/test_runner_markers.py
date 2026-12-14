@@ -10,6 +10,7 @@ import pytest
 
 from ssi_asset_limits import microcosm_chunks
 from ssi_asset_limits import microcosm_run as runner
+from ssi_asset_limits.run_receipt import code_digest
 
 
 @pytest.fixture
@@ -65,6 +66,8 @@ def test_worker_invalidates_receipt_then_atomically_records_hashes(
     receipt = json.loads(marker.read_text())
     assert receipt == published[marker]
     assert receipt["bundle_manifest_sha256"] == release.source_sha256
+    assert receipt["code_digest"] == code_digest()
+    assert receipt["chunk"] == str(chunk)
     assert receipt["chunk_sha256"] == runner.sha256_file(chunk)
     assert receipt["output_sha256"] == {
         f"{name}.csv.gz": runner.sha256_file(tmp_path / f"{name}.csv.gz")

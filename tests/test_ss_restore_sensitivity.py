@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from scripts import ss_restore_sensitivity as restore
+from ssi_asset_limits import microcosm_run, run_receipt
 from ssi_asset_limits.microcosm_run import SCENARIOS, sha256_file
 from ssi_asset_limits.publish import check_sensitivity
 from tests.test_microcosm_run import (
@@ -52,6 +53,8 @@ def rerun(tmp_path, monkeypatch):
         },
     }
     (certified / "run_metadata.json").write_text(json.dumps(metadata))
+    with run_receipt.run_lock(certified, exclusive=True):
+        run_receipt.write_receipt(certified)
     out = tmp_path / "restored"
     candidate = out / restore.CANDIDATE
     candidate.parent.mkdir(parents=True)
@@ -103,7 +106,7 @@ def rerun(tmp_path, monkeypatch):
 def test_restore_refuses_mixed_receipts_before_splice_or_metadata(
     rerun, field, value
 ):
-    certified, metadata, out = rerun
+    _, metadata, out = rerun
     # Same commit, population and inputs, with just one invalid receipt.
     path = out / "workers/ten_twenty/receipt.json"
     receipt = json.loads(path.read_text())
@@ -113,7 +116,7 @@ def test_restore_refuses_mixed_receipts_before_splice_or_metadata(
         restore.main()
     assert not (out / "persons.csv.gz").exists()
     with pytest.raises(ValueError, match="ten_twenty"):
-        restore.write_metadata(certified, metadata, out)
+        restore.run_scenarios(metadata, out)
     assert not (out / "run_metadata.json").exists()
 
 
@@ -121,7 +124,7 @@ def test_restore_refuses_mixed_receipts_before_splice_or_metadata(
     "changed", ["candidate", "summary", "table", "source"]
 )
 def test_restore_verifies_bytes_before_reuse_and_splicing(rerun, changed):
-    certified, metadata, out = rerun
+    certified, _, out = rerun
     if changed == "candidate":
         (out / restore.CANDIDATE).write_bytes(b"other candidate")
     elif changed == "summary":
@@ -136,7 +139,7 @@ def test_restore_verifies_bytes_before_reuse_and_splicing(rerun, changed):
     with pytest.raises(ValueError, match="Candidate|worker"):
         restore.main()
     with pytest.raises(ValueError, match="Candidate|worker"):
-        restore.splice(certified, metadata, out)
+        restore.splice(certified, out)
     assert not (out / "persons.csv.gz").exists()
 
 
@@ -151,7 +154,7 @@ def test_restore_refuses_replaced_source_chunk(rerun):
     certified, _, out = rerun
     (out / restore.CANDIDATE).unlink()
     (certified / "source.h5").write_bytes(b"other source")
-    with pytest.raises(ValueError, match="source chunks"):
+    with pytest.raises(ValueError, match="chunk .* differs"):
         restore.main()
 
 
@@ -193,3 +196,54 @@ def test_restore_checks_new_worker_before_splicing(rerun, monkeypatch):
         restore.main()
     assert not (out / "persons.csv.gz").exists()
     assert not (out / "run_metadata.json").exists()
+
+
+@pytest.mark.parametrize("field", ["code_digest", "chunk"])
+def test_restore_reruns_stale_worker_only(rerun, monkeypatch, field):
+    _, metadata, out = rerun
+    path = out / "workers/ten_twenty/receipt.json"
+    receipt = json.loads(path.read_text())
+    receipt[field] = "c" * 64 if field == "code_digest" else "old/path.h5"
+    path.write_text(json.dumps(receipt))
+    launched = []
+
+    def rerun_worker(chunk, scenario, destination):
+        launched.append(scenario)
+        write_receipt(
+            destination, chunk, scenario, *restore.verified_bundle(metadata)
+        )
+
+    monkeypatch.setattr(restore, "_run_scenario", rerun_worker)
+    restore.main()
+    assert launched == ["ten_twenty"]
+    with run_receipt.open_run(out) as result:
+        for worker in result.metadata["diagnostics"]["workers"]:
+            assert worker["code_digest"] == run_receipt.code_digest()
+            assert worker["chunk"] == str(out / restore.CANDIDATE)
+
+
+def test_restore_refuses_replaced_certified_table(rerun):
+    certified, _, out = rerun
+    (certified / "persons.csv.gz").write_bytes(b"partial rerun")
+    with pytest.raises(ValueError, match="persons.csv.gz differs"):
+        restore.main()
+    assert not (out / "run_receipt.json").exists()
+
+
+def test_restore_refuses_certified_run_from_another_revision(
+    rerun, monkeypatch
+):
+    _, _, out = rerun
+    monkeypatch.setattr(microcosm_run, "code_digest", lambda: "f" * 64)
+    with pytest.raises(ValueError, match="different code"):
+        restore.main()
+    assert not (out / "run_receipt.json").exists()
+
+
+def test_restore_leaves_legacy_source_unverified(rerun):
+    certified, _, out = rerun
+    (certified / "run_receipt.json").unlink()
+    with pytest.raises(run_receipt.LegacyRun):
+        restore.main()
+    assert not (certified / "run_receipt.json").exists()
+    assert not (out / "run_receipt.json").exists()

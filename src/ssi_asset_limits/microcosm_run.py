@@ -17,7 +17,6 @@ frame weights (person weights inherited from households when not stored).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.metadata
 import json
 import os
@@ -27,13 +26,27 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
+from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
+
+from .run_receipt import (
+    METADATA_FILE,
+    RECEIPT_FILE,
+    code_digest,
+    run_lock,
+    sha256_bytes,
+    sha256_path,
+    write_receipt,
+)
+from .strict_io import load_json, load_json_bytes, read_csv_bytes
 
 SCENARIOS = ("baseline", "ten_twenty", "no_limit")
 WORKER_TABLES = ("persons", "households", "persons_diagnostics")
@@ -89,11 +102,7 @@ MARITAL_AMOUNTS = (
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as file:
-        for block in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_path(path)[0]
 
 
 def write_marker(path: Path, data: dict) -> None:
@@ -112,7 +121,7 @@ def write_marker(path: Path, data: dict) -> None:
 def _read_marker(path: Path) -> dict:
     """Treat an absent or truncated completion marker as unfinished."""
     try:
-        marker = json.loads(path.read_text())
+        marker = load_json(path)
     except (FileNotFoundError, ValueError):
         return {}
     return marker if isinstance(marker, dict) else {}
@@ -261,9 +270,9 @@ def _certified_runtime(release) -> str:
         .joinpath("data", "bundle", "manifest.json")
         .read_bytes()
     )
-    if release.source_sha256 != hashlib.sha256(source).hexdigest():
+    if release.source_sha256 != sha256_bytes(source):
         raise ValueError("US release and packaged bundle manifest disagree")
-    bundle = json.loads(source)
+    bundle = load_json_bytes(source, "bundle manifest")
     us = bundle.get("extras", {}).get("us", [])
     required = {"policyengine-core", "policyengine-us", "spm-calculator"}
     if not required.issubset(us):
@@ -490,6 +499,7 @@ def run_worker(
     from .reform import create_asset_limit_reform
 
     started = time.monotonic()
+    digest = code_digest()
     release = _certified_release()
     chunk_sha256 = sha256_file(chunk)
     reforms = []
@@ -578,6 +588,7 @@ def run_worker(
         "scenario": scenario,
         "variant": variant,
         "variant_source_sha256": variant_source_sha256(variant),
+        "code_digest": digest,
         **code_state(),
         "peak_rss_gib": peak_rss_gib(),
         "wall_seconds": time.monotonic() - started,
@@ -590,10 +601,27 @@ def run_worker(
     print(json.dumps(receipt), flush=True)
 
 
-def _merge_scenarios(workers: Path, filename: str, identifier: str):
+def require_current_code(receipts: Iterable[dict]) -> None:
+    """An earlier worker can become stale while later workers are running."""
+    current = code_digest()
+    if any(receipt.get("code_digest") != current for receipt in receipts):
+        raise ValueError("Run inputs were computed with different code")
+
+
+def _merge_scenarios(
+    workers: Path, filename: str, identifier: str, receipts: Iterable[dict]
+) -> pd.DataFrame:
+    """Parse exactly the bytes covered by the already accepted receipts."""
     merged = None
-    for scenario in SCENARIOS:
-        frame = pd.read_csv(workers / scenario / f"{filename}.csv.gz")
+    for scenario, receipt in zip(SCENARIOS, receipts, strict=True):
+        path = workers / scenario / f"{filename}.csv.gz"
+        data = path.read_bytes()
+        if (
+            receipt["scenario"] != scenario
+            or sha256_bytes(data) != receipt["output_sha256"][path.name]
+        ):
+            raise ValueError(f"{path} differs from the worker receipt")
+        frame = read_csv_bytes(data, str(path))
         if frame[identifier].duplicated().any():
             raise ValueError(f"duplicate {identifier} in {workers}/{scenario}")
         frame = frame.set_index(identifier)
@@ -611,7 +639,11 @@ def _merge_scenarios(workers: Path, filename: str, identifier: str):
     return merged.reset_index()
 
 
-def assemble_run(workers_dir: Path, chunk_count: int, out_dir: Path) -> None:
+def assemble_run(
+    workers_dir: Path, receipts: list[dict], out_dir: Path
+) -> dict[str, float]:
+    """Assemble workers in the manifest's chunk and scenario order."""
+    require_current_code(receipts)
     tables = {}
     for filename, identifier in (
         ("persons", "person_id"),
@@ -621,18 +653,30 @@ def assemble_run(workers_dir: Path, chunk_count: int, out_dir: Path) -> None:
         tables[filename] = pd.concat(
             [
                 _merge_scenarios(
-                    workers_dir / f"chunk_{i:04d}", filename, identifier
+                    workers_dir / f"chunk_{i:04d}", filename, identifier, batch
                 )
-                for i in range(chunk_count)
+                for i, batch in enumerate(
+                    batched(receipts, len(SCENARIOS), strict=True)
+                )
             ],
             ignore_index=True,
         )
+    return write_tables(out_dir, tables)
+
+
+def write_tables(
+    out_dir: Path, tables: dict[str, pd.DataFrame]
+) -> dict[str, float]:
     validate_run_frames(
         tables["persons"], tables["households"], tables["persons_diagnostics"]
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     for filename, frame in tables.items():
         frame.to_csv(out_dir / f"{filename}.csv.gz", index=False)
+    return {
+        entity: float(tables[f"{entity}s"][f"{entity}_weight"].sum())
+        for entity in ("person", "household")
+    }
 
 
 def _admitted(arguments: list[str]) -> None:
@@ -713,6 +757,13 @@ def _prepared(
     return manifest
 
 
+def worker_matches_code_and_path(receipt: dict, chunk: Path) -> bool:
+    return (
+        receipt.get("chunk") == str(chunk)
+        and receipt.get("code_digest") == code_digest()
+    )
+
+
 def _finished(
     destination: Path,
     chunk: Path,
@@ -728,6 +779,7 @@ def _finished(
     if (
         receipt.get("bundle_id") != bundle_id
         or receipt.get("scenario") != scenario
+        or not worker_matches_code_and_path(receipt, chunk)
         or receipt.get("variant") != variant
         or receipt.get("variant_source_sha256")
         != variant_source_sha256(variant)
@@ -753,6 +805,18 @@ def _finished(
     return receipt
 
 
+@contextmanager
+def run_writer(out_dir: Path) -> Iterator[None]:
+    """Exclude other writers from the completion check through the receipt."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with run_lock(out_dir, exclusive=True):
+        if (out_dir / METADATA_FILE).exists():
+            raise ValueError("out-dir already contains a completed run")
+        # A leftover receipt without metadata cannot describe the new run.
+        (out_dir / RECEIPT_FILE).unlink(missing_ok=True)
+        yield
+
+
 def run(
     out_dir: Path,
     chunk_size: int,
@@ -762,6 +826,17 @@ def run(
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
     _check_variant(variant)
+    with run_writer(out_dir):
+        _run_locked(out_dir, chunk_size, cached_dataset, variant)
+        write_receipt(out_dir)
+
+
+def _run_locked(
+    out_dir: Path,
+    chunk_size: int,
+    cached_dataset: Path | None,
+    variant: str | None,
+) -> None:
     started = time.monotonic()
     release = _certified_release()
     provenance = _provenance(release)
@@ -770,9 +845,6 @@ def run(
             f" Sensitivity variant, not the certified engine: "
             f"{VARIANTS[variant][2]}."
         )
-    if (out_dir / "run_metadata.json").exists():
-        raise ValueError("out-dir already contains a completed run")
-    out_dir.mkdir(parents=True, exist_ok=True)
     freeze_path = out_dir / "uv-pip-freeze.txt"
     freeze_path.write_text(
         subprocess.check_output(
@@ -839,15 +911,7 @@ def run(
                     "a new directory with --chunk-size "
                     f"{max(1, chunk_size // 2)}"
                 )
-    assemble_run(out_dir / "workers", manifest["chunk_count"], out_dir)
-    output_weight_totals = {
-        entity: float(
-            pd.read_csv(
-                out_dir / f"{entity}s.csv.gz", usecols=[f"{entity}_weight"]
-            )[f"{entity}_weight"].sum()
-        )
-        for entity in ("person", "household")
-    }
+    output_weight_totals = assemble_run(out_dir / "workers", receipts, out_dir)
     diagnostics = {
         **manifest,
         "bundle_manifest_sha256": release.source_sha256,

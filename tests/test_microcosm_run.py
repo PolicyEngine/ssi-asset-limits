@@ -17,6 +17,7 @@ from ssi_asset_limits.microcosm_run import (
     write_run_metadata,
 )
 from ssi_asset_limits.publish import publish
+from ssi_asset_limits.run_receipt import code_digest
 
 SCENARIOS = ("baseline", "ten_twenty", "no_limit")
 DIAGNOSTIC_VARIABLES = (
@@ -279,6 +280,24 @@ def write_worker_tables(workers, index, scenario, frames):
         frame[columns].to_csv(destination / f"{filename}.csv.gz", index=False)
 
 
+def assembly_receipts(workers, chunk_count):
+    receipts = []
+    for index in range(chunk_count):
+        chunk = workers / f"chunk_{index:04d}.h5"
+        chunk.write_bytes(bytes([index]))
+        for scenario in SCENARIOS:
+            receipts.append(
+                write_receipt(
+                    workers / chunk.stem / scenario,
+                    chunk,
+                    scenario,
+                    "us-test",
+                    "a" * 64,
+                )
+            )
+    return receipts
+
+
 def test_assembly_joins_scenarios_by_id_and_concatenates_chunks(tmp_path):
     workers = tmp_path / "workers"
     for index in range(2):
@@ -295,7 +314,7 @@ def test_assembly_joins_scenarios_by_id_and_concatenates_chunks(tmp_path):
             )
             write_worker_tables(workers, index, scenario, ordered)
     out_dir = tmp_path / "run"
-    assemble_run(workers, 2, out_dir)
+    assemble_run(workers, assembly_receipts(workers, 2), out_dir)
     persons = pd.read_csv(out_dir / "persons.csv.gz")
     households = pd.read_csv(out_dir / "households.csv.gz")
     diagnostics = pd.read_csv(out_dir / "persons_diagnostics.csv.gz")
@@ -315,8 +334,9 @@ def test_assembly_rejects_scenario_population_changes(tmp_path, changed):
         if scenario == "no_limit":
             frames[0].loc[0, changed] += 1
         write_worker_tables(workers, 0, scenario, frames)
+    receipts = assembly_receipts(workers, 1)
     with pytest.raises(ValueError):
-        assemble_run(workers, 1, tmp_path / "run")
+        assemble_run(workers, receipts, tmp_path / "run")
 
 
 @pytest.mark.parametrize("missing", sorted(PROVENANCE_FIELDS))
@@ -379,6 +399,8 @@ def write_receipt(destination, chunk, scenario, bundle_id, manifest_sha256):
         "bundle_id": bundle_id,
         "bundle_manifest_sha256": manifest_sha256,
         "scenario": scenario,
+        "code_digest": code_digest(),
+        "chunk": str(chunk),
         "chunk_sha256": sha256_file(chunk),
         "output_sha256": {
             path.name: sha256_file(path)
