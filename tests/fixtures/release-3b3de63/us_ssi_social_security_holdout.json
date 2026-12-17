@@ -1,0 +1,51 @@
+{
+  "age_bands": [
+    {
+      "age_band": "18_64",
+      "benchmark_concurrent_recipients": 1080790,
+      "benchmark_share": 0.2734885241554243,
+      "benchmark_ssi_recipients": 3951866,
+      "difference_percentage_points": -13.913622732725676,
+      "label": "Ages 18\u201364",
+      "maximum_age": 64,
+      "minimum_age": 18,
+      "share": 0.13435229682816754,
+      "weighted_concurrent_recipients": 637952.6124961674,
+      "weighted_ssi_recipients": 4748356.578615766
+    },
+    {
+      "age_band": "65_plus",
+      "benchmark_concurrent_recipients": 1410664,
+      "benchmark_share": 0.5713265100726863,
+      "benchmark_ssi_recipients": 2469103,
+      "difference_percentage_points": -19.2045188209621,
+      "label": "Ages 65+",
+      "maximum_age": null,
+      "minimum_age": 65,
+      "share": 0.3792813218630653,
+      "weighted_concurrent_recipients": 904584.9589385986,
+      "weighted_ssi_recipients": 2384997.380032301
+    }
+  ],
+  "benchmark": {
+    "derivation": "sum the four With Social Security Number rows / All recipients",
+    "period": "December 2024",
+    "population": "recipients of federally administered SSI payments",
+    "source": "SSA SSI Annual Statistical Report, 2024",
+    "source_url": "https://www.ssa.gov/policy/docs/statcomps/ssi_asr/2024/sect02.html#table9",
+    "table": 9,
+    "year": 2024
+  },
+  "comparability": "SSA counts recipients in December 2024, including federally administered state supplementation; the model counts positive annual ssi and social_security benefits in 2024. This is a held-out diagnostic, not an exact population or period match, a calibration target, or a release gate.",
+  "denominator": "persons with ssi > 0 in the age band",
+  "enforced": false,
+  "measure": "share of SSI recipients receiving Social Security",
+  "numerator": "denominator persons with social_security > 0",
+  "period": 2024,
+  "release_id": "populace-us-2024-3b3de63-12693b9db03d-20261127T193416Z",
+  "schema_version": 1,
+  "status": "available",
+  "target_role": "validation",
+  "used_for_calibration": false,
+  "weight_basis": "person's calibrated household_weight"
+}

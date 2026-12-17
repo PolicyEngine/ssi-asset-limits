@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ from ssi_asset_limits.microcosm_run import (
     write_run_metadata,
 )
 from ssi_asset_limits.publish import publish
+from ssi_asset_limits.run_receipt import LegacyRun, code_digest
 
 SCENARIOS = ("baseline", "ten_twenty", "no_limit")
 DIAGNOSTIC_VARIABLES = (
@@ -142,7 +144,8 @@ def provenance():
     }
 
 
-def test_run_schema_and_publisher_round_trip(tmp_path):
+def test_run_schema_and_receiptless_publish_refused(tmp_path):
+    """The summary of a receipted run is checked in test_publish."""
     persons, households, diagnostics = run_frames()
     validate_run_frames(persons, households, diagnostics)
     persons.to_csv(tmp_path / "persons.csv.gz", index=False)
@@ -158,18 +161,9 @@ def test_run_schema_and_publisher_round_trip(tmp_path):
     assert set(metadata) == {"provenance", "diagnostics"}
     assert set(metadata["provenance"]) == PROVENANCE_FIELDS
     assert metadata["diagnostics"]["chunk_count"] == 1
-    published = publish(tmp_path, tmp_path / "public")
-    assert published["provenance"] == {
-        key: value
-        for key, value in provenance().items()
-        if key != "method_note"
-    }
-    assert published["baseline"]["total_recipients"] == 20
-    assert published["baseline"]["total_federal_ssi"] == 120_000
-    for scenario in published["scenarios"]:
-        metrics = {row["metric"]: row["value"] for row in scenario["summary"]}
-        assert metrics["new_recipients"] == 20
-        assert metrics["annual_ssi_cost"] == 80_000
+    with pytest.raises(LegacyRun):
+        publish(tmp_path, tmp_path / "public")
+    assert not (tmp_path / "public").exists()
 
 
 @pytest.mark.parametrize(
@@ -265,7 +259,7 @@ def test_diagnostics_row_order_does_not_change_identity():
 
 def write_worker_tables(workers, index, scenario, frames):
     destination = workers / f"chunk_{index:04d}" / scenario
-    destination.mkdir(parents=True)
+    destination.mkdir(parents=True, exist_ok=True)
     for filename, frame in zip(
         ("persons", "households", "persons_diagnostics"), frames
     ):
@@ -276,6 +270,24 @@ def write_worker_tables(workers, index, scenario, frames):
             or column.endswith(f"_{scenario}")
         ]
         frame[columns].to_csv(destination / f"{filename}.csv.gz", index=False)
+
+
+def assembly_receipts(workers, chunk_count):
+    receipts = []
+    for index in range(chunk_count):
+        chunk = workers / f"chunk_{index:04d}.h5"
+        chunk.write_bytes(bytes([index]))
+        for scenario in SCENARIOS:
+            receipts.append(
+                write_receipt(
+                    workers / chunk.stem / scenario,
+                    chunk,
+                    scenario,
+                    "us-test",
+                    "a" * 64,
+                )
+            )
+    return receipts
 
 
 def test_assembly_joins_scenarios_by_id_and_concatenates_chunks(tmp_path):
@@ -294,7 +306,7 @@ def test_assembly_joins_scenarios_by_id_and_concatenates_chunks(tmp_path):
             )
             write_worker_tables(workers, index, scenario, ordered)
     out_dir = tmp_path / "run"
-    assemble_run(workers, 2, out_dir)
+    assemble_run(workers, assembly_receipts(workers, 2), out_dir)
     persons = pd.read_csv(out_dir / "persons.csv.gz")
     households = pd.read_csv(out_dir / "households.csv.gz")
     diagnostics = pd.read_csv(out_dir / "persons_diagnostics.csv.gz")
@@ -314,8 +326,9 @@ def test_assembly_rejects_scenario_population_changes(tmp_path, changed):
         if scenario == "no_limit":
             frames[0].loc[0, changed] += 1
         write_worker_tables(workers, 0, scenario, frames)
+    receipts = assembly_receipts(workers, 1)
     with pytest.raises(ValueError):
-        assemble_run(workers, 1, tmp_path / "run")
+        assemble_run(workers, receipts, tmp_path / "run")
 
 
 @pytest.mark.parametrize("missing", sorted(PROVENANCE_FIELDS))
@@ -341,9 +354,9 @@ def test_admission_retries_only_gate_failures(monkeypatch):
     monkeypatch.setattr(
         microcosm_run,
         "_run_in_group",
-        lambda command: calls.append(command) or next(codes),
+        lambda command, lock_fd: calls.append(command) or next(codes),
     )
-    microcosm_run._admitted(["_worker"])
+    microcosm_run._admitted(["_worker"], 7)
     assert len(calls) == 3
     assert calls[0][:3] == [
         "heavy",
@@ -351,9 +364,11 @@ def test_admission_retries_only_gate_failures(monkeypatch):
         str(microcosm_run.WORKER_MEM_GIB),
     ]
 
-    monkeypatch.setattr(microcosm_run, "_run_in_group", lambda command: 1)
+    monkeypatch.setattr(
+        microcosm_run, "_run_in_group", lambda command, lock_fd: 1
+    )
     with pytest.raises(subprocess.CalledProcessError):
-        microcosm_run._admitted(["_worker"])
+        microcosm_run._admitted(["_worker"], 7)
 
 
 def test_admission_gives_up_after_the_retry_budget(monkeypatch):
@@ -364,63 +379,109 @@ def test_admission_gives_up_after_the_retry_budget(monkeypatch):
     monkeypatch.setattr(
         microcosm_run,
         "_run_in_group",
-        lambda command: calls.append(command) or 71,
+        lambda command, lock_fd: calls.append(command) or 71,
     )
     with pytest.raises(subprocess.CalledProcessError):
-        microcosm_run._admitted(["_worker"])
+        microcosm_run._admitted(["_worker"], 7)
     assert len(calls) == microcosm_run.ADMISSION_RETRIES
 
 
-def test_finished_worker_is_recognised_only_for_the_same_chunk(tmp_path):
+def write_receipt(destination, chunk, scenario, bundle_id, manifest_sha256):
+    from ssi_asset_limits.microcosm_run import sha256_file
+
+    receipt = {
+        "bundle_id": bundle_id,
+        "bundle_manifest_sha256": manifest_sha256,
+        "scenario": scenario,
+        "code_digest": code_digest(),
+        "chunk": str(chunk),
+        "chunk_sha256": sha256_file(chunk),
+        "output_sha256": {
+            path.name: sha256_file(path)
+            for path in destination.glob("*.csv.gz")
+        },
+        "peak_rss_gib": 1,
+        "code_commit": "a993903",
+        "code_dirty": False,
+    }
+    (destination / "receipt.json").write_text(json.dumps(receipt))
+    return receipt
+
+
+def test_finished_worker_is_recognised_only_for_the_same_chunk(
+    tmp_path, us_bundle
+):
     from ssi_asset_limits import microcosm_run
 
     chunk = tmp_path / "chunk_0000.h5"
     chunk.write_bytes(b"first batch")
     destination = tmp_path / "workers" / "chunk_0000" / "baseline"
     destination.mkdir(parents=True)
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", us_bundle.bundle_id
+    )
     for name in ("persons", "households", "persons_diagnostics"):
         (destination / f"{name}.csv.gz").write_bytes(b"")
-    (destination / "receipt.json").write_text(
-        json.dumps(
-            {
-                "scenario": "baseline",
-                "chunk_sha256": microcosm_run.sha256_file(chunk),
-            }
-        )
+    write_receipt(
+        destination,
+        chunk,
+        "baseline",
+        us_bundle.bundle_id,
+        us_bundle.source_sha256,
     )
-    assert microcosm_run._finished(destination, chunk, "baseline")
-    assert not microcosm_run._finished(destination, chunk, "no_limit")
+    assert microcosm_run._finished(
+        destination, chunk, "baseline", us_bundle.bundle_id
+    )
+    assert not microcosm_run._finished(
+        destination, chunk, "no_limit", us_bundle.bundle_id
+    )
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", "us-other"
+    )
     chunk.write_bytes(b"a different batch")
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", us_bundle.bundle_id
+    )
     chunk.write_bytes(b"first batch")
     (destination / "persons.csv.gz").unlink()
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", us_bundle.bundle_id
+    )
 
 
 def test_prepared_requires_the_certified_source_and_chunk_size(tmp_path):
     from ssi_asset_limits import microcosm_run
 
+    digest = "c" * 64
     manifest_path = tmp_path / "chunk_manifest.json"
-    assert not microcosm_run._prepared(manifest_path, 8_000)
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
     chunk = tmp_path / "chunk_0000.h5"
     chunk.write_bytes(b"x")
     manifest = {
-        "source_sha256": microcosm_run.DATASET_SHA256,
+        "code_digest": code_digest(),
+        "source_sha256": digest,
         "chunk_size": 8_000,
         "chunk_paths": [str(chunk)],
+        "chunk_count": 1,
+        "chunks": [
+            {"path": str(chunk), "sha256": microcosm_run.sha256_file(chunk)}
+        ],
     }
     manifest_path.write_text(json.dumps(manifest))
-    assert microcosm_run._prepared(manifest_path, 8_000)
-    assert not microcosm_run._prepared(manifest_path, 4_000)
+    assert microcosm_run._prepared(manifest_path, 8_000, digest)
+    assert not microcosm_run._prepared(manifest_path, 4_000, digest)
     manifest_path.write_text(json.dumps({**manifest, "source_sha256": "0"}))
-    assert not microcosm_run._prepared(manifest_path, 8_000)
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
     manifest_path.write_text(json.dumps(manifest))
+    chunk.write_bytes(b"replaced by another bundle")
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
     chunk.unlink()
-    assert not microcosm_run._prepared(manifest_path, 8_000)
+    assert not microcosm_run._prepared(manifest_path, 8_000, digest)
 
 
-def test_variant_workers_are_not_mistaken_for_certified_ones(tmp_path):
+def test_variant_workers_are_not_mistaken_for_certified_ones(
+    tmp_path, us_bundle
+):
     from ssi_asset_limits import microcosm_run
 
     chunk = tmp_path / "chunk_0000.h5"
@@ -429,33 +490,39 @@ def test_variant_workers_are_not_mistaken_for_certified_ones(tmp_path):
     destination.mkdir(parents=True)
     for name in ("persons", "households", "persons_diagnostics"):
         (destination / f"{name}.csv.gz").write_bytes(b"")
-    receipt = {
-        "scenario": "baseline",
-        "chunk_sha256": microcosm_run.sha256_file(chunk),
-    }
-    (destination / "receipt.json").write_text(json.dumps(receipt))
-    assert microcosm_run._finished(destination, chunk, "baseline")
+    receipt = write_receipt(
+        destination,
+        chunk,
+        "baseline",
+        us_bundle.bundle_id,
+        us_bundle.source_sha256,
+    )
+    assert microcosm_run._finished(
+        destination, chunk, "baseline", us_bundle.bundle_id
+    )
     assert not microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", us_bundle.bundle_id, "resource_deeming"
     )
     receipt["variant"] = "resource_deeming"
     (destination / "receipt.json").write_text(json.dumps(receipt))
     # A variant receipt must also name the reform source it ran.
     assert not microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", us_bundle.bundle_id, "resource_deeming"
     )
     receipt["variant_source_sha256"] = microcosm_run.variant_source_sha256(
         "resource_deeming"
     )
     (destination / "receipt.json").write_text(json.dumps(receipt))
     assert microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", us_bundle.bundle_id, "resource_deeming"
     )
-    assert not microcosm_run._finished(destination, chunk, "baseline")
+    assert not microcosm_run._finished(
+        destination, chunk, "baseline", us_bundle.bundle_id
+    )
     receipt["variant_source_sha256"] = "0" * 64
     (destination / "receipt.json").write_text(json.dumps(receipt))
     assert not microcosm_run._finished(
-        destination, chunk, "baseline", "resource_deeming"
+        destination, chunk, "baseline", us_bundle.bundle_id, "resource_deeming"
     )
 
 
@@ -479,3 +546,344 @@ def test_unknown_variant_is_refused_before_anything_runs(tmp_path):
 
     with pytest.raises(ValueError, match="unknown variant"):
         microcosm_run.run(tmp_path, 8_000, None, "not_a_variant")
+
+
+def install_bundle(tmp_path, monkeypatch, runtime, model, core, spm):
+    """Provide packaged pins and independently mutable installed versions."""
+    from ssi_asset_limits import microcosm_run
+
+    release = SimpleNamespace(
+        bundle_id=f"us-{runtime}",
+        policyengine_version=runtime,
+        model_package=SimpleNamespace(name="policyengine-us", version=model),
+        certification=SimpleNamespace(
+            certified_for_model_version=model, data_build_id="new-build"
+        ),
+        default_dataset="new_default",
+        datasets={
+            "new_default": SimpleNamespace(
+                path="frames/new.h5", sha256="c" * 64
+            )
+        },
+        certified_data_artifact=SimpleNamespace(
+            dataset="new_default", build_id="new-build", sha256="c" * 64
+        ),
+    )
+    versions = {
+        "policyengine": runtime,
+        "policyengine-us": model,
+        "policyengine-core": core,
+        "spm-calculator": spm,
+    }
+    packages = {**versions, "policyengine-uk": "2.102.3"}
+    manifest = {
+        "bundle_version": runtime,
+        "policyengine_version": runtime,
+        "data_releases": {"us": release},
+        "extras": {
+            "us": ["policyengine-core", "policyengine-us", "spm-calculator"]
+        },
+        "packages": {
+            name: {"version": version} for name, version in packages.items()
+        },
+    }
+    path = tmp_path / "policyengine" / "data" / "bundle" / "manifest.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(manifest, default=vars))
+    release.source_sha256 = microcosm_run.sha256_file(path)
+    monkeypatch.setattr(microcosm_run, "files", tmp_path.joinpath)
+    monkeypatch.setitem(
+        sys.modules,
+        "policyengine.provenance.manifest",
+        SimpleNamespace(get_release_manifest={"us": release}.__getitem__),
+    )
+    monkeypatch.setattr(
+        microcosm_run.importlib.metadata, "version", versions.__getitem__
+    )
+    return release, versions
+
+
+@pytest.fixture
+def us_bundle(tmp_path, monkeypatch):
+    """A future certified release, distinct from the published pins."""
+    release, _ = install_bundle(
+        tmp_path, monkeypatch, "7.0.0", "3.0.0", "4.0.0", "2.0.0"
+    )
+    return release
+
+
+@pytest.mark.parametrize(
+    ("runtime", "model", "core", "spm"),
+    [
+        ("6.2.5", "2.2.1", "3.32.10", "1.0.0"),
+        ("6.27.1", "2.2.3", "3.43.0", "1.1.0"),
+    ],
+)
+def test_certify_matching_us_runtime(
+    tmp_path, monkeypatch, runtime, model, core, spm
+):
+    from ssi_asset_limits.microcosm_run import _certified_release
+
+    release, _ = install_bundle(
+        tmp_path, monkeypatch, runtime, model, core, spm
+    )
+    assert _certified_release() is release
+
+
+@pytest.mark.parametrize("package", ["policyengine-core", "spm-calculator"])
+def test_refuse_mismatched_us_dependency(tmp_path, monkeypatch, package):
+    from ssi_asset_limits.microcosm_run import _certified_release
+
+    _, installed = install_bundle(
+        tmp_path, monkeypatch, "6.2.5", "2.2.1", "3.32.10", "1.0.0"
+    )
+    installed[package] = "9.9.9"
+    with pytest.raises(ValueError, match=package):
+        _certified_release()
+
+
+def test_provenance_follows_the_installed_bundle(us_bundle):
+    from ssi_asset_limits.microcosm_run import certified_provenance
+
+    actual = certified_provenance()
+    assert set(actual) == PROVENANCE_FIELDS
+    assert actual["policyengine_version"] == "7.0.0"
+    assert actual["bundle_id"] == "us-7.0.0"
+    assert actual["model_package"] == "policyengine-us"
+    assert actual["model_version"] == "3.0.0"
+    assert actual["dataset"] == "new_default"
+    assert actual["dataset_build_id"] == "new-build"
+    assert actual["dataset_sha256"] == "c" * 64
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("bundle_id", "us-6.2.5"),
+        ("source_sha256", "f" * 64),
+        ("policyengine_version", "6.2.5"),
+        ("model_package.version", "2.2.1"),
+        ("certification.certified_for_model_version", "2.2.1"),
+        ("certification.data_build_id", "other-build"),
+        ("certified_data_artifact", None),
+        ("certified_data_artifact.build_id", None),
+        ("certified_data_artifact.dataset", "other"),
+        ("certified_data_artifact.sha256", "a" * 64),
+        ("datasets", {"new_default": SimpleNamespace(sha256=None)}),
+    ],
+)
+def test_refuse_a_mismatched_or_incomplete_bundle(us_bundle, field, value):
+    from ssi_asset_limits.microcosm_run import certified_provenance
+
+    parent, _, name = field.rpartition(".")
+    setattr(getattr(us_bundle, parent) if parent else us_bundle, name, value)
+    with pytest.raises(ValueError, match="bundle|certified"):
+        certified_provenance()
+
+
+def test_prepare_uses_the_default_dataset_name_and_digest(
+    tmp_path, us_bundle, monkeypatch
+):
+    from ssi_asset_limits import microcosm_chunks, microcosm_run
+
+    cached = tmp_path / "cached.h5"
+    cached.write_bytes(b"tiny fixture")
+    digest = microcosm_run.sha256_file(cached)
+    us_bundle.datasets["new_default"].sha256 = digest
+    us_bundle.certified_data_artifact.sha256 = digest
+
+    def materialize(country, data_dir):
+        assert country == "us"
+        assert (data_dir / "new.h5").read_bytes() == b"tiny fixture"
+        return SimpleNamespace(path=data_dir / "new.h5", source_uri="fixture")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "policyengine.provenance.dataset_materialization",
+        SimpleNamespace(materialize_dataset=materialize),
+    )
+    monkeypatch.setattr(
+        microcosm_chunks,
+        "split_household_dataset",
+        lambda *args: {"chunks": [{"path": str(cached)}]},
+    )
+    microcosm_run.prepare(tmp_path, 1, cached)
+    manifest = json.loads((tmp_path / "chunk_manifest.json").read_text())
+    assert manifest["source_sha256"] == digest
+    cached.write_bytes(b"wrong default")
+    with pytest.raises(ValueError, match="cached dataset sha256"):
+        microcosm_run.prepare(tmp_path, 1, cached)
+
+
+def test_resource_deeming_refused_only_when_native(monkeypatch, tmp_path):
+    from ssi_asset_limits import microcosm_run
+
+    engine = SimpleNamespace(variables={})
+    monkeypatch.setitem(
+        sys.modules, "policyengine_us.system", SimpleNamespace(system=engine)
+    )
+    microcosm_run._check_variant("resource_deeming")
+    engine.variables["ssi_resources_deemed_from_ineligible_parent"] = object()
+    microcosm_run._check_variant(None)
+    with pytest.raises(
+        ValueError, match="deeming is native.*without --variant"
+    ):
+        microcosm_run.run(tmp_path, 8_000, None, "resource_deeming")
+    with pytest.raises(ValueError, match="deeming is native"):
+        microcosm_run._variant_reform("resource_deeming")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "table", ["persons", "households", "persons_diagnostics"]
+)
+def test_resume_rejects_replaced_table_under_original_receipt(
+    tmp_path, table, us_bundle
+):
+    from ssi_asset_limits.microcosm_run import _finished
+
+    chunk = tmp_path / "chunk.h5"
+    chunk.write_bytes(b"same certified population")
+    scenario = "ten_twenty"
+    destination = tmp_path / "chunk_0000" / scenario
+    write_worker_tables(tmp_path, 0, scenario, run_frames())
+    write_receipt(
+        destination,
+        chunk,
+        scenario,
+        us_bundle.bundle_id,
+        us_bundle.source_sha256,
+    )
+    assert _finished(destination, chunk, scenario, us_bundle.bundle_id)
+    path = destination / f"{table}.csv.gz"
+    replacement = pd.read_csv(path)
+    column = {
+        "persons": "ssi_ten_twenty",
+        "households": "snap_ten_twenty",
+        "persons_diagnostics": "takes_up_ssi_if_eligible_ten_twenty",
+    }[table]
+    replacement.loc[0, column] = 3_456 if table != "persons_diagnostics" else 0
+    replacement.to_csv(path, index=False)
+    assert not _finished(destination, chunk, scenario, us_bundle.bundle_id)
+
+
+def test_resume_rejects_legacy_or_truncated_markers(tmp_path, us_bundle):
+    from ssi_asset_limits import microcosm_run as runner
+
+    chunk = tmp_path / "chunk.h5"
+    chunk.write_bytes(b"same certified population")
+    scenario = "baseline"
+    destination = tmp_path / "chunk_0000" / scenario
+    write_worker_tables(tmp_path, 0, scenario, run_frames())
+    receipt = write_receipt(
+        destination,
+        chunk,
+        scenario,
+        us_bundle.bundle_id,
+        us_bundle.source_sha256,
+    )
+    marker = destination / "receipt.json"
+    for missing in ("bundle_manifest_sha256", "output_sha256"):
+        marker.write_text(
+            json.dumps({k: v for k, v in receipt.items() if k != missing})
+        )
+        assert not runner._finished(
+            destination, chunk, scenario, us_bundle.bundle_id
+        )
+    receipt["bundle_manifest_sha256"] = "0" * 64
+    marker.write_text(json.dumps(receipt))
+    assert not runner._finished(
+        destination, chunk, scenario, us_bundle.bundle_id
+    )
+
+    manifest = tmp_path / "chunk_manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "code_digest": code_digest(),
+                "source_sha256": "a" * 64,
+                "chunk_size": 1,
+                "chunk_count": 1,
+                "chunk_paths": [str(chunk)],
+                "chunks": [{"path": str(chunk)}],
+            }
+        )
+    )
+    assert not runner._prepared(manifest, 1, "a" * 64)
+    for path in (manifest, marker):
+        path.write_text('{"partial":')
+    assert not runner._prepared(manifest, 1, "a" * 64)
+    assert not runner._finished(
+        destination, chunk, scenario, us_bundle.bundle_id
+    )
+
+
+def test_one_process_per_scenario_per_batch_and_only_stale_workers_rerun(
+    tmp_path, us_bundle, monkeypatch
+):
+    from ssi_asset_limits import microcosm_checks
+    from ssi_asset_limits import microcosm_run as runner
+
+    chunks = []
+    for i in range(2):
+        path = tmp_path / f"chunk_{i:04d}.h5"
+        path.write_bytes(bytes([i]))
+        chunks.append({"path": str(path), "sha256": runner.sha256_file(path)})
+    manifest = {
+        "code_digest": code_digest(),
+        "source_sha256": us_bundle.datasets["new_default"].sha256,
+        "chunk_size": 1,
+        "chunk_count": 2,
+        "chunk_paths": [c["path"] for c in chunks],
+        "chunks": chunks,
+    }
+    (tmp_path / "chunk_manifest.json").write_text(json.dumps(manifest))
+    launched = []
+
+    def fake_process(command, lock_fd):
+        assert "_worker" in command
+        chunk = Path(command[command.index("--chunk") + 1])
+        index = chunk.read_bytes()[0]
+        scenario = command[command.index("--scenario") + 1]
+        destination = Path(command[command.index("--out-dir") + 1])
+        launched.append((index, scenario))
+        frames = run_frames()
+        for frame in frames:
+            if "person_id" in frame:
+                frame["person_id"] += index * 1000
+            frame["household_id"] += index * 10
+        write_worker_tables(tmp_path / "workers", index, scenario, frames)
+        write_receipt(
+            destination,
+            chunk,
+            scenario,
+            us_bundle.bundle_id,
+            us_bundle.source_sha256,
+        )
+        return 0
+
+    monkeypatch.setattr(runner, "_run_in_group", fake_process)
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "fixture")
+    monkeypatch.setattr(microcosm_checks, "write_checks", lambda *args: None)
+    runner.run(tmp_path, 1, None)
+    assert launched == [(i, s) for i in range(2) for s in SCENARIOS]
+    readme = Path(__file__).parents[1] / "README.md"
+    assert "one process per scenario per batch" in readme.read_text()
+    marker = tmp_path / "run_metadata.json"
+    metadata = json.loads(marker.read_text())
+    assert runner.verified_bundle(metadata) == (
+        us_bundle.bundle_id,
+        us_bundle.source_sha256,
+    )
+
+    # Simulate an interruption before completion, with a single table from B.
+    marker.unlink()
+    table = tmp_path / "workers/chunk_0000/ten_twenty/persons.csv.gz"
+    replacement = pd.read_csv(table)
+    replacement.loc[0, "ssi_ten_twenty"] = 3_456
+    replacement.to_csv(table, index=False)
+    launched.clear()
+    runner.run(tmp_path, 1, None)
+    assert launched == [(0, "ten_twenty")]
+    assembled = pd.read_csv(tmp_path / "persons.csv.gz")
+    assert assembled.loc[0, "ssi_ten_twenty"] == 4_000
