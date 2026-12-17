@@ -36,7 +36,15 @@ import pandas as pd
 from . import strict_io
 from .calculators import RESOURCE_BINS
 from .microcosm_chunks import person_entity_id_column
-from .microcosm_run import code_state
+from .microcosm_run import (
+    DIAGNOSTIC_FLAGS,
+    MARITAL_AMOUNTS,
+    MARITAL_FLAGS,
+    POVERTY_FLAG_PREFIXES,
+    SCENARIOS,
+    code_state,
+    is_flag,
+)
 from .run_receipt import RECEIPT_FILE, VerifiedRun, open_run, sha256_path
 
 BASELINE = "baseline"
@@ -203,9 +211,53 @@ def _require_nonnegative(frame: pd.DataFrame, columns: list[str]) -> None:
             raise ValueError(f"negative {column} observation")
 
 
+def _scenario_columns(names, suffix=""):
+    return {
+        f"{name}_{scenario}{suffix}"
+        for name in names
+        for scenario in SCENARIOS
+    }
+
+
+_FLAGS = DIAGNOSTIC_FLAGS + MARITAL_FLAGS
+ENGINE_RANGES = {
+    "nonnegative": {
+        "age",
+        "person_weight",
+        "household_weight",
+        "ssi_countable_resources",
+    }
+    | _scenario_columns(("ssi", "snap", "ssi_amount_if_eligible")),
+    "finite": _scenario_columns(
+        {"household_net_income", "income_tax", *MARITAL_AMOUNTS}
+        - {"ssi_amount_if_eligible"}
+    ),
+    "fraction": _scenario_columns(_FLAGS),
+    "binary": _scenario_columns(_FLAGS, "_january")
+    | {f"{prefix}{s}" for prefix in POVERTY_FLAG_PREFIXES for s in SCENARIOS},
+}
+
+
+def validate_engine_values(frame: pd.DataFrame) -> None:
+    """Check all present measurements, including optional diagnostics."""
+    for rule, columns in ENGINE_RANGES.items():
+        present = [column for column in frame if column in columns]
+        if rule == "nonnegative":
+            _require_nonnegative(frame, present)
+            continue
+        _require_observed(frame, present)
+        for column in present:
+            values = frame[column]
+            if rule == "binary" and not is_flag(values):
+                raise ValueError(f"{column} is not a true/false flag")
+            if rule == "fraction" and not values.between(0, 1).all():
+                raise ValueError(f"{column} must be between 0 and 1")
+
+
 def validate_payments(persons: pd.DataFrame) -> None:
     """Check age, weights and SSI before classifying any recipient."""
-    _require_nonnegative(
+    validate_engine_values(persons)
+    _require_observed(
         persons,
         [
             "age",
@@ -677,6 +729,7 @@ def _compute_checks(
     """Require a complete, unambiguous population before computing shares."""
     manifest = _manifest(metadata)
     validate_payments(persons)
+    validate_engine_values(diagnostics)
     persons = align_diagnostics(persons, diagnostics)
     inputs = load_frame_inputs(manifest["chunk_paths"], manifest)
     if unique_ids(inputs, "person_id", "chunks") != set(persons.index):
@@ -718,6 +771,7 @@ def _compute_checks(
 
 def compute_checks(run: VerifiedRun) -> dict[str, pd.DataFrame]:
     """Read the verified tables and chunks under open_run's lock."""
+    validate_engine_values(run.table("households.csv.gz"))
     return _compute_checks(
         run.table("persons.csv.gz"),
         run.table("persons_diagnostics.csv.gz"),

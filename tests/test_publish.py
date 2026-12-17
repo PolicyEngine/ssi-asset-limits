@@ -9,6 +9,7 @@ from hypothesis import strategies as st
 
 from scripts import ss_restore_sensitivity as restore
 from ssi_asset_limits import admin_checks, microcosm_run, run_receipt
+from ssi_asset_limits.calculators import RESOURCE_BINS
 from ssi_asset_limits.comparators import OACT_LETTERS
 from ssi_asset_limits.microcosm_run import sha256_file
 from ssi_asset_limits.publish import (
@@ -153,11 +154,36 @@ def test_publish_round_trip(tmp_path):
     results = publish(run, out)
     written = json.loads((out / "results.json").read_text())
     assert written == json.loads(json.dumps(results))
+    assert set(written) == {
+        "provenance",
+        "population",
+        "precision_note",
+        "baseline",
+        "scenarios",
+        "comparators",
+        "published_with",
+        "held_out_checks",
+    }
+    assert set(written["provenance"]) == PROVENANCE.keys() - {"method_note"}
     assert (out / "ten_twenty_by_age.csv").exists()
     assert [s["key"] for s in written["scenarios"]] == [
         "ten_twenty",
         "no_limit",
     ]
+
+
+@pytest.mark.parametrize("copies", [0, 2], ids=["gap", "overlap"])
+def test_resource_bins_must_cover_each_person_once(
+    tmp_path, monkeypatch, copies
+):
+    run, out = tmp_path / "run", tmp_path / "out"
+    write_run(run, *toy_frames())
+    # People in the first band have no SSI gain, so dollar totals still agree.
+    bins = RESOURCE_BINS[:1] * copies + RESOURCE_BINS[1:]
+    monkeypatch.setattr("ssi_asset_limits.publish.RESOURCE_BINS", bins)
+    with pytest.raises(ValueError, match="resource bin"):
+        publish(run, out)
+    assert not out.exists()
 
 
 def test_receipted_runner_summary(tmp_path):
@@ -348,6 +374,44 @@ def test_sensitivity_runs_cannot_be_published_as_the_estimate(tmp_path):
         "ten_twenty",
         "no_limit",
     ]
+
+
+@pytest.mark.parametrize(
+    ("cwd", "target"),
+    [
+        ("project", "public/data"),
+        ("project/scripts", "../public/data"),
+        (".", "absolute"),
+        ("checkout", "public/data"),
+    ],
+)
+def test_sensitivity_cannot_overwrite_public_data(
+    tmp_path, monkeypatch, cwd, target
+):
+    project = tmp_path / "project"
+    module = project / "src/ssi_asset_limits/publish.py"
+    monkeypatch.setattr("ssi_asset_limits.publish.__file__", str(module))
+    run = tmp_path / "run"
+    write_run(run, *toy_frames(), "resource_deeming")
+    (tmp_path / cwd).mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(tmp_path / cwd)
+    out = project / "public/data" if target == "absolute" else Path(target)
+    with pytest.raises(ValueError, match="sensitivity run"):
+        publish(run, out, allow_variant=True)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("variant", [RESTORE, "resource_deeming"])
+def test_standalone_sensitivity_provenance(tmp_path, variant):
+    run, out = tmp_path / "run", tmp_path / "out"
+    metadata = write_run(run, *toy_frames(), variant)
+    publish(run, out, allow_variant=True)
+    provenance = json.loads((out / "results.json").read_text())["provenance"]
+    assert provenance["variant"] == variant
+    assert (
+        provenance.get("variant_source_sha256")
+        == metadata["diagnostics"]["variant_source_sha256"]
+    )
 
 
 def test_held_out_checks_are_recomputed_from_verified_run(tmp_path):

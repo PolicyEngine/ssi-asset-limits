@@ -213,6 +213,34 @@ def test_g4_unknown_if_weight_cannot_be_mapped(tmp_path):
     assert gate.married_share_pct(path) is None
 
 
+@pytest.mark.parametrize(
+    "inputs,status",
+    [
+        # A tiny additional unmarried weight puts the share below 51.1%.
+        # Widening the float32s before taking decimal text flips the verdict.
+        (
+            {
+                "older_weights": [
+                    511 * 16425 / 16384,
+                    489 * 16425 / 16384,
+                    1e-14,
+                    0,
+                ]
+            },
+            "fail",
+        ),
+        ({"older_weights": [0.511, 0.489, 0, 0]}, "pass"),
+        ({"older_weights": [0.611, 0.389, 0, 0]}, "pass"),
+    ],
+    indirect=["inputs"],
+)
+def test_g4_uses_stored_weight_precision_at_limits(inputs, tmp_path, status):
+    exit_code = gate_cli(inputs, tmp_path)
+    report = json.loads((tmp_path / "gate.json").read_text())
+    assert report["items"]["G4"]["status"] == status
+    assert exit_code == int(status == "fail")
+
+
 def make_run(
     run,
     frame,
@@ -220,6 +248,7 @@ def make_run(
     affected=False,
     reporter=False,
     weights=None,
+    older_weights=None,
     omitted=None,
     split=False,
 ):
@@ -246,6 +275,10 @@ def make_run(
             "household_weight": [500, 56, 20, 14, 10, 100, 100],
         }
     )
+    if older_weights is not None:
+        households["household_weight"] = pd.Series(
+            [500, *older_weights, 100, 100], dtype="float32"
+        )
     diagnostics = pd.DataFrame(
         {
             "person_id": ids,

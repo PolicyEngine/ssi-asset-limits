@@ -36,7 +36,7 @@ from .comparators import (
     SSA_FEDERAL_PAYMENT_RECIPIENTS_DEC_2024,
     SSA_SSI_MONTHLY_DEC_2024_LABEL,
 )
-from .microcosm_chunks import dataset_person_weights
+from .microcosm_chunks import person_entity_id_column
 from .microcosm_run import _certified_release, sha256_file
 from .run_receipt import (
     METADATA_FILE,
@@ -259,9 +259,13 @@ def married_share_pct(
         ):
             return None
         older = people.loc[people["age"] >= 65]
-        # No person_weight is selected, so each person gets their household's
-        # weight even when the frame also supplies explicit person weights.
-        weights = dataset_person_weights(older, households)
+        # Map household weights without widening float32. weight_sum needs
+        # the shortest decimal representation at the frame's precision.
+        key = person_entity_id_column(older, "household")
+        by_id = households.set_index("household_id")["household_weight"]
+        weights = older[key].map(by_id).to_numpy()
+        if weights.dtype.kind not in "iuf":
+            return None
         codes = older["A_MARITL"]
     except (KeyError, ValueError, TypeError, OSError, RuntimeError):
         return None

@@ -280,6 +280,8 @@ def validate_run_frames(
     diagnostics: pd.DataFrame,
 ) -> None:
     """Check the publisher's contract and IDs without importing the engine."""
+    from .admin_checks import validate_engine_values
+
     person_columns = {
         "person_id",
         "household_id",
@@ -314,6 +316,7 @@ def validate_run_frames(
             or frame[identifier].duplicated().any()
         ):
             raise ValueError(f"{name}: missing or duplicate {identifier}")
+        validate_engine_values(frame)
         numeric = frame.select_dtypes(include=["number", "bool"])
         if not np.isfinite(numeric.to_numpy(dtype=float)).all():
             raise ValueError(f"{name}: nonfinite values")
@@ -321,17 +324,6 @@ def validate_run_frames(
         raise ValueError("persons/households: orphan household_id")
     if set(persons.person_id) != set(diagnostics.person_id):
         raise ValueError("diagnostics: person_id mismatch")
-    for frame, name in (
-        (persons, "person_weight"),
-        (households, "household_weight"),
-    ):
-        if (frame[name] < 0).any():
-            raise ValueError(f"negative {name}")
-    for column in persons.columns:
-        if column.startswith(POVERTY_FLAG_PREFIXES) and not is_flag(
-            persons[column]
-        ):
-            raise ValueError(f"persons: {column} is not a true/false flag")
 
 
 def write_run_metadata(

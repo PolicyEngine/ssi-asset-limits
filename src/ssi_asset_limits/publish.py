@@ -251,9 +251,11 @@ def scenario_resource_bins(persons: pd.DataFrame, key: str) -> list[dict]:
     w = persons["person_weight"]
     resources = persons["ssi_countable_resources"]
     change = persons[f"ssi_{key}"] - persons[f"ssi_{BASELINE}"]
+    memberships = np.zeros(len(persons), dtype=int)
     rows = []
     for resource_bin in RESOURCE_BINS:
         mask = resource_bin.mask(resources)
+        memberships += mask.to_numpy(dtype=bool, na_value=False)
         people = _wsum(w, mask)
         added = _wsum(w, change.where(mask, 0.0))
         rows.append(
@@ -264,6 +266,8 @@ def scenario_resource_bins(persons: pd.DataFrame, key: str) -> list[dict]:
                 "average_gain": 0.0 if people == 0 else added / people,
             }
         )
+    if (memberships != 1).any():
+        raise ValueError("each person must belong to exactly one resource bin")
     return rows
 
 
@@ -619,7 +623,6 @@ def _tables(run: VerifiedRun) -> tuple[pd.DataFrame, pd.DataFrame]:
     if run.variant is not None:
         # Sensitivities shown beside the estimate do not run compute_checks.
         admin_checks.align_diagnostics(persons, diagnostics)
-        admin_checks.validate_payments(persons)
     return persons, households
 
 
@@ -689,17 +692,26 @@ def publish(
     sensitivity_dirs: list[Path] | None = None,
 ) -> dict:
     with open_run(run_dir) as run:
-        if run.variant is not None and (
-            not allow_variant
-            or out_dir.resolve() == Path("public/data").resolve()
-        ):
-            raise ValueError(
-                f"{run_dir} is a sensitivity run ({run.variant}). To tabulate "
-                "it, pass --allow-variant and an output directory other than "
-                "public/data"
-            )
+        if run.variant is not None:
+            root = Path(__file__).resolve().parents[2]
+            protected = {
+                (root / "public/data").resolve(),
+                Path("public/data").resolve(),
+            }
+            if not allow_variant or out_dir.resolve() in protected:
+                raise ValueError(
+                    f"{run_dir} is a sensitivity run ({run.variant}). "
+                    "To tabulate it, pass --allow-variant and an output "
+                    "directory other than public/data"
+                )
         persons, households = _tables(run)
         results = build_results(persons, households, run.metadata)
+        if run.variant is not None:
+            provenance = results["provenance"]
+            provenance["variant"] = run.variant
+            source = run.metadata["diagnostics"].get("variant_source_sha256")
+            if source is not None:
+                provenance["variant_source_sha256"] = source
         state = code_state()
         results["published_with"] = {
             "publisher": state,
