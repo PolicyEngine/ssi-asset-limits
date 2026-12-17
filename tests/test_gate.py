@@ -338,6 +338,7 @@ def make_run(
         },
         "diagnostics": {
             **counts,
+            "code_digest": code,
             "chunk_paths": [str(chunk)],
             "chunks": [{"path": str(chunk), "sha256": chunk_digest, **counts}],
             "chunk_count": 1,

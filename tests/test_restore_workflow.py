@@ -1,6 +1,10 @@
 """Splice a synthetic household into a receipted two-household run."""
 
+import importlib.util
+import json
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -9,6 +13,7 @@ from scripts import ss_restore_sensitivity as restore
 from ssi_asset_limits import microcosm_run as runner
 from ssi_asset_limits import run_receipt
 from ssi_asset_limits.microcosm_chunks import NESTED_ENTITIES
+from ssi_asset_limits.publish import sensitivity
 from ssi_asset_limits.strict_io import read_csv
 from tests.test_microcosm_chunks import write_source
 from tests.test_microcosm_run import (
@@ -17,6 +22,7 @@ from tests.test_microcosm_run import (
     write_receipt,
     write_worker_tables,
 )
+from tests.test_publish import toy_frames, write_metadata, write_run
 
 WEIGHTS = [10.00000000000013, 490.00000000000637]
 
@@ -85,7 +91,7 @@ def _setup(tmp_path, monkeypatch, prefix="person_", affected=True):
         )
         run_receipt.write_receipt(certified)
 
-    def worker(candidate, scenario, destination):
+    def worker(candidate, scenario, destination, lock_fd):
         with (
             pytest.raises(run_receipt.RunBusy),
             run_receipt.run_lock(out, exclusive=True),
@@ -94,7 +100,9 @@ def _setup(tmp_path, monkeypatch, prefix="person_", affected=True):
         repaired = [frame.iloc[:1].copy() for frame in frames]
         repaired[0]["ssi_ten_twenty"] = 3000
         write_worker_tables(destination.parent, 0, scenario, repaired)
-        (destination.parent / "chunk_0000" / scenario).rename(destination)
+        destination.mkdir(exist_ok=True)
+        for table in (destination.parent / "chunk_0000" / scenario).iterdir():
+            table.replace(destination / table.name)
         write_receipt(
             destination,
             candidate,
@@ -161,6 +169,120 @@ def test_restore_rejects_worker_swap_after_verification(tmp_path, monkeypatch):
         restore.main()
     assert not (out / "persons.csv.gz").exists()
     assert not (out / "run_receipt.json").exists()
+
+
+def _interrupt(*args, **kwargs):
+    raise InterruptedError
+
+
+def test_repaired_file_from_older_script_is_not_reused(tmp_path, monkeypatch):
+    """An older script doubled benefits and stopped after its workers ran."""
+    _, out = _setup(tmp_path, monkeypatch)
+    source = Path(restore.__file__).read_text()
+    marker = "    return person\n"
+    assert source.count(marker) == 1
+    older = tmp_path / "ss_restore_sensitivity.py"
+    older.write_text(
+        source.replace(
+            marker,
+            f'    person["social_security_retirement"] *= 2\n{marker}',
+        )
+    )
+    spec = importlib.util.spec_from_file_location("older_restore", older)
+    old = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(old)
+    old._certified_release = restore._certified_release
+    old._run_scenario = restore._run_scenario
+    old._splice_tables = _interrupt
+    with pytest.raises(InterruptedError):
+        old.main()
+    candidate = out / restore.CANDIDATE
+    wrong = pd.read_hdf(candidate, "person")
+    assert wrong.social_security_retirement.tolist() == [2400]
+
+    worker = Mock(wraps=restore._run_scenario)
+    with monkeypatch.context() as resumed:
+        resumed.setattr(restore, "_run_scenario", worker)
+        resumed.setattr(restore, "_splice_tables", _interrupt)
+        with pytest.raises(InterruptedError):
+            restore.main()
+    repaired = pd.read_hdf(candidate, "person")
+    assert repaired.social_security_retirement.tolist() == [1200]
+    launched = [call.args[1] for call in worker.call_args_list]
+    assert launched == list(runner.SCENARIOS)
+
+    # A second resume on unchanged code needs neither rebuild nor workers.
+    monkeypatch.setattr(restore, "build_candidate", _interrupt)
+    monkeypatch.setattr(restore, "_run_scenario", _interrupt)
+    restore.main()
+    marker = json.loads((out / "candidate.json").read_text())
+    assert marker["code_digest"] == run_receipt.code_digest()
+    assert marker["script_sha256"] == runner.sha256_file(
+        Path(restore.__file__)
+    )
+    with run_receipt.open_run(out) as run:
+        assert run.variant == run_receipt.RESTORE
+        assert run.metadata["diagnostics"]["candidate"] == marker
+
+
+@pytest.mark.parametrize(
+    "change", ["no_marker", "no_package", "no_script", "other_package"]
+)
+def test_restore_rebuilds_unverified_candidate(tmp_path, monkeypatch, change):
+    _, out = _setup(tmp_path, monkeypatch)
+    with monkeypatch.context() as first:
+        first.setattr(restore, "_run_scenario", _interrupt)
+        with pytest.raises(InterruptedError):
+            restore.main()
+
+    candidate = out / restore.CANDIDATE
+    with pd.HDFStore(candidate, "a") as store:
+        wrong = store["person"]
+        wrong["social_security_retirement"] *= 2
+        store.put("person", wrong, format="fixed")
+    marker = out / "candidate.json"
+    if change == "no_marker":
+        marker.unlink()
+    else:
+        summary = json.loads(marker.read_text())
+        summary["sha256"] = runner.sha256_file(candidate)
+        if change == "no_package":
+            summary.pop("code_digest", None)
+        elif change == "no_script":
+            summary.pop("script_sha256", None)
+        else:
+            summary["code_digest"] = "0" * 64
+        runner.write_marker(marker, summary)
+    restore.main()
+    repaired = pd.read_hdf(candidate, "person")
+    assert repaired.social_security_retirement.tolist() == [1200]
+
+
+def test_interrupted_repair_never_exposes_partial_file(tmp_path, monkeypatch):
+    _, out = _setup(tmp_path, monkeypatch)
+
+    def interrupt_build(paths, destination):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(b"partial")
+        raise InterruptedError
+
+    monkeypatch.setattr(restore, "build_candidate", interrupt_build)
+    with pytest.raises(InterruptedError):
+        restore.main()
+    assert not (out / restore.CANDIDATE).exists()
+    assert not (out / "candidate.json").exists()
+
+
+@pytest.mark.parametrize("field", ["code_digest", "script_sha256"])
+def test_publisher_refuses_repair_from_other_code(tmp_path, field):
+    persons, households = toy_frames()
+    base = write_run(tmp_path / "certified", persons, households)
+    out = tmp_path / "restored"
+    metadata = write_run(out, persons, households, run_receipt.RESTORE)
+    metadata["diagnostics"]["candidate"][field] = "0" * 64
+    write_metadata(out, metadata)
+    with pytest.raises(ValueError, match="(?i)candidate|repaired|restoration"):
+        sensitivity(out, persons, base)
 
 
 def test_restore_omits_empty_sensitivity_on_retry(

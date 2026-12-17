@@ -38,6 +38,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 
+from .microcosm_chunks import dataset_person_weights, person_entity_id_column
 from .run_receipt import (
     METADATA_FILE,
     RECEIPT_FILE,
@@ -137,24 +138,72 @@ def csv_gz_bytes(frame: pd.DataFrame) -> bytes:
     return buffer.getvalue()
 
 
-def _check_engine_ids(
-    chunk: Path, persons: pd.DataFrame, households: pd.DataFrame
+def _check_weights(
+    chunk: Path, actual: pd.Series, expected: np.ndarray
 ) -> None:
-    """Every person and household in the chunk, each exactly once."""
-    with pd.HDFStore(chunk, "r") as store:
-        expected = {
-            "person_id": set(store["person"]["person_id"]),
-            "household_id": set(store["household"]["household_id"]),
-        }
-    for frame, identifier in (
-        (persons, "person_id"),
-        (households, "household_id"),
+    """The Census uprating factor is common within each population."""
+    weights = actual.to_numpy(dtype=float)
+    zero = expected == 0
+    ratios = weights[~zero] / expected[~zero]
+    if (
+        (weights[zero] != 0).any()
+        or not np.isfinite(ratios).all()
+        or (ratios <= 0).any()
+        or (ratios.size and ratios.max() > ratios.min() * (1 + 1e-6))
     ):
-        ids = frame[identifier]
-        if ids.duplicated().any() or set(ids) != expected[identifier]:
+        raise ValueError(
+            f"{chunk}: inconsistent engine {actual.name} uprating"
+        )
+
+
+def _check_engine_inputs(
+    chunk: Path,
+    persons: pd.DataFrame,
+    households: pd.DataFrame,
+    diagnostics: pd.DataFrame,
+) -> None:
+    """Match each engine row to the chunk by ID, regardless of row order."""
+    with pd.HDFStore(chunk, "r") as store:
+        people = store["person"]
+        homes = store["household"]
+
+    def aligned(frame: pd.DataFrame, ids: pd.Series) -> pd.DataFrame:
+        indexed = frame.set_index(ids.name, drop=False)
+        if (
+            not ids.is_unique
+            or not indexed.index.is_unique
+            or set(ids) != set(indexed.index)
+        ):
             raise ValueError(
-                f"{chunk}: engine {identifier} values differ from the chunk"
+                f"{chunk}: engine {ids.name} values differ from the chunk"
             )
+        return indexed.loc[ids]
+
+    people = aligned(people, persons["person_id"])
+    homes = aligned(homes, households["household_id"])
+    for actual, column in (
+        (
+            persons["household_id"],
+            person_entity_id_column(people, "household"),
+        ),
+        (
+            diagnostics["marital_unit_id"],
+            person_entity_id_column(people, "marital_unit"),
+        ),
+        (persons["age"], "age"),
+    ):
+        if not np.array_equal(actual, people[column]):
+            raise ValueError(
+                f"{chunk}: engine {actual.name} values differ from the chunk"
+            )
+    _check_weights(
+        chunk,
+        households["household_weight"],
+        homes["household_weight"].to_numpy(dtype=float),
+    )
+    _check_weights(
+        chunk, persons["person_weight"], dataset_person_weights(people, homes)
+    )
 
 
 def _read_marker(path: Path) -> dict:
@@ -417,6 +466,7 @@ def prepare(
 
     from .microcosm_chunks import split_household_dataset
 
+    digest = code_digest()
     started = time.monotonic()
     release = _certified_release()
     dataset = release.datasets[release.default_dataset]
@@ -444,6 +494,7 @@ def prepare(
         chunk["sha256"] = sha256_file(Path(chunk["path"]))
     manifest.update(
         {
+            "code_digest": digest,
             "source_uri": source.source_uri,
             "source_sha256": dataset.sha256,
             "preparation_peak_rss_gib": peak_rss_gib(),
@@ -608,7 +659,7 @@ def run_worker(
         diagnostics[f"{name}_{scenario}"] = _calculate(
             simulation, name, "person"
         )
-    _check_engine_ids(chunk, persons, households)
+    _check_engine_inputs(chunk, persons, households, diagnostics)
     destination.mkdir(parents=True, exist_ok=True)
     receipt_path = destination / "receipt.json"
     receipt_path.unlink(missing_ok=True)
@@ -722,7 +773,7 @@ def write_tables(
     }
 
 
-def _admitted(arguments: list[str]) -> None:
+def _admitted(arguments: list[str], lock_fd: int) -> None:
     command = [
         "heavy",
         "--mem",
@@ -736,7 +787,7 @@ def _admitted(arguments: list[str]) -> None:
     # heavy exits 71 when its queue could not be joined and 75 when it gave
     # up waiting; neither means the worker ran, so those are retried.
     for attempt in range(ADMISSION_RETRIES):
-        returncode = _run_in_group(command)
+        returncode = _run_in_group(command, lock_fd)
         if returncode == 0:
             return
         if returncode not in (71, 75) or attempt == ADMISSION_RETRIES - 1:
@@ -744,12 +795,12 @@ def _admitted(arguments: list[str]) -> None:
         time.sleep(60 * (attempt + 1))
 
 
-def _run_in_group(command: list[str]) -> int:
-    # A synchronous child in a new group is terminated on a catchable
-    # interruption. A coordinator killed outright can leave its worker
-    # running, so workers hash their own bytes and assembly rejects any file
-    # that changed after its receipt.
-    process = subprocess.Popen(command, start_new_session=True)
+def _run_in_group(command: list[str], lock_fd: int) -> int:
+    # Kill the group on a catchable interruption. On SIGKILL, heavy keeps
+    # the writer lock while it waits for (or execs) the child.
+    process = subprocess.Popen(
+        command, start_new_session=True, pass_fds=(lock_fd,)
+    )
     try:
         return process.wait()
     except BaseException:
@@ -791,10 +842,11 @@ def chunks_match(manifest: dict) -> bool:
 def _prepared(
     manifest_path: Path, chunk_size: int, dataset_sha256: str
 ) -> dict | None:
-    """Return only the manifest whose source and chunks we verified."""
+    """Only reuse chunks prepared by this code from this source."""
     manifest = _read_marker(manifest_path)
     if (
-        manifest.get("source_sha256") != dataset_sha256
+        manifest.get("code_digest") != code_digest()
+        or manifest.get("source_sha256") != dataset_sha256
         or manifest.get("chunk_size") != chunk_size
         or not chunks_match(manifest)
     ):
@@ -851,15 +903,16 @@ def _finished(
 
 
 @contextmanager
-def run_writer(out_dir: Path) -> Iterator[None]:
+def run_writer(out_dir: Path) -> Iterator[int]:
     """Exclude other writers from the completion check through the receipt."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    with run_lock(out_dir, exclusive=True):
+    with run_lock(out_dir, exclusive=True) as lock_fd:
+        assert lock_fd is not None  # Only read-only readers can skip locking.
         if (out_dir / METADATA_FILE).exists():
             raise ValueError("out-dir already contains a completed run")
         # A leftover receipt without metadata cannot describe the new run.
         (out_dir / RECEIPT_FILE).unlink(missing_ok=True)
-        yield
+        yield lock_fd
 
 
 def run(
@@ -871,8 +924,8 @@ def run(
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
     _check_variant(variant)
-    with run_writer(out_dir):
-        _run_locked(out_dir, chunk_size, cached_dataset, variant)
+    with run_writer(out_dir) as lock_fd:
+        _run_locked(out_dir, chunk_size, cached_dataset, variant, lock_fd)
         write_receipt(out_dir)
 
 
@@ -881,6 +934,7 @@ def _run_locked(
     chunk_size: int,
     cached_dataset: Path | None,
     variant: str | None,
+    lock_fd: int,
 ) -> None:
     started = time.monotonic()
     release = _certified_release()
@@ -903,7 +957,7 @@ def _run_locked(
         prep_args = ["_prepare", "--out-dir", str(out_dir)]
         if cached_dataset:
             prep_args += ["--cached-dataset", str(cached_dataset)]
-        _admitted([*prep_args, "--chunk-size", str(chunk_size)])
+        _admitted([*prep_args, "--chunk-size", str(chunk_size)], lock_fd)
         manifest = _prepared(manifest_path, chunk_size, dataset_sha256)
         if manifest is None:
             raise ValueError(
@@ -939,7 +993,7 @@ def _run_locked(
                 ]
                 if variant is not None:
                     worker_args += ["--variant", variant]
-                _admitted(worker_args)
+                _admitted(worker_args, lock_fd)
                 receipt = _finished(
                     *worker, bundle_manifest_sha256=release.source_sha256
                 )

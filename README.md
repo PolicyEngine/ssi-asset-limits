@@ -138,12 +138,14 @@ producing a run, not tampering. They must catch:
 - stale, partial or interrupted files, including a later partial rerun that
   overwrites one table;
 - a resume that mixes code revisions, bundles or chunks;
-- two processes writing one run, including a worker still running after its
-  coordinator was killed;
+- two processes writing one run, including a preparation or worker left
+  running after its coordinator was killed. A retry is refused until that
+  process ends;
 - arithmetic that moves a value across a limit;
 - malformed, repeated or out-of-range data;
-- a run that leaves out part of the certified population, including an
-  engine that returns fewer or repeated people;
+- a run that leaves out part of the certified population, or an engine
+  that returns fewer or repeated people or assigns them a different
+  household, marital unit, age or incorrectly uprated weight;
 - schema changes in the frame.
 
 The limits apply to the numbers the run records. Workers write weights as
@@ -158,6 +160,10 @@ replacing the certified dataset or the frame while the runner or the gate is
 reading it: each hashes the file and then reads it by path. The defences
 against both are review and the receipt digest committed with the published
 results.
+
+G6 reads only the first line of the review, so the gate cannot tell which
+run it covers. When you run the gate, check that the review names the
+receipt SHA-256 in `gate.json`.
 
 ### Current certified bundle
 

@@ -61,6 +61,8 @@ def rerun(tmp_path, monkeypatch):
     with pd.HDFStore(candidate, "w") as store:
         store.put("household", run_frames()[1])
     summary = {
+        "code_digest": run_receipt.code_digest(),
+        "script_sha256": sha256_file(restore.__file__),
         "sha256": sha256_file(candidate),
         "households": 1,
         "source_sha256": base["dataset_sha256"],
@@ -120,15 +122,11 @@ def test_restore_refuses_mixed_receipts_before_splice_or_metadata(
     assert not (out / "run_metadata.json").exists()
 
 
-@pytest.mark.parametrize(
-    "changed", ["candidate", "summary", "table", "source"]
-)
+@pytest.mark.parametrize("changed", ["candidate", "table", "source"])
 def test_restore_verifies_bytes_before_reuse_and_splicing(rerun, changed):
     certified, _, out = rerun
     if changed == "candidate":
         (out / restore.CANDIDATE).write_bytes(b"other candidate")
-    elif changed == "summary":
-        (out / "candidate.json").unlink()
     elif changed == "table":
         (out / "workers/no_limit/persons.csv.gz").write_bytes(b"other output")
     else:
@@ -186,7 +184,7 @@ def test_restore_checks_new_worker_before_splicing(rerun, monkeypatch):
         destination.write_bytes(contents)
         return {"sha256": sha256_file(destination), "households": 1}
 
-    def foreign_worker(chunk, scenario, destination):
+    def foreign_worker(chunk, scenario, destination, lock_fd):
         assert scenario == "no_limit"
         write_receipt(destination, chunk, scenario, "us-6.27.1", "d" * 64)
 
@@ -207,7 +205,7 @@ def test_restore_reruns_stale_worker_only(rerun, monkeypatch, field):
     path.write_text(json.dumps(receipt))
     launched = []
 
-    def rerun_worker(chunk, scenario, destination):
+    def rerun_worker(chunk, scenario, destination, lock_fd):
         launched.append(scenario)
         write_receipt(
             destination, chunk, scenario, *restore.verified_bundle(metadata)

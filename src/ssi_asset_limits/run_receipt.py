@@ -93,13 +93,14 @@ def code_digest(package: Path = PACKAGE) -> str:
 
 
 @contextmanager
-def run_lock(run_dir: Path, *, exclusive: bool) -> Iterator[None]:
+def run_lock(run_dir: Path, *, exclusive: bool) -> Iterator[int | None]:
     """Hold the run's advisory lock; never wait for it.
 
     Writers take it exclusively for the whole run, readers shared. A held
     lock raises ``RunBusy`` rather than blocking. A read-only directory
     without a lock file cannot be being written, so a shared lock is then
-    skipped.
+    skipped. Writers pass the descriptor to children. Closing our copy
+    leaves the flock in force until the last copy is closed.
     """
     path = Path(run_dir) / LOCK_FILE
     try:
@@ -117,8 +118,12 @@ def run_lock(run_dir: Path, *, exclusive: bool) -> Iterator[None]:
         try:
             fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RunBusy(f"{run_dir} is locked by another process") from None
-        yield
+            raise RunBusy(
+                f"{run_dir} is locked by another process. A process left over "
+                "from an interrupted run may still be working. The lock "
+                "clears when that process ends."
+            ) from None
+        yield handle
     finally:
         os.close(handle)
 

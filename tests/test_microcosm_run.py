@@ -354,9 +354,9 @@ def test_admission_retries_only_gate_failures(monkeypatch):
     monkeypatch.setattr(
         microcosm_run,
         "_run_in_group",
-        lambda command: calls.append(command) or next(codes),
+        lambda command, lock_fd: calls.append(command) or next(codes),
     )
-    microcosm_run._admitted(["_worker"])
+    microcosm_run._admitted(["_worker"], 7)
     assert len(calls) == 3
     assert calls[0][:3] == [
         "heavy",
@@ -364,9 +364,11 @@ def test_admission_retries_only_gate_failures(monkeypatch):
         str(microcosm_run.WORKER_MEM_GIB),
     ]
 
-    monkeypatch.setattr(microcosm_run, "_run_in_group", lambda command: 1)
+    monkeypatch.setattr(
+        microcosm_run, "_run_in_group", lambda command, lock_fd: 1
+    )
     with pytest.raises(subprocess.CalledProcessError):
-        microcosm_run._admitted(["_worker"])
+        microcosm_run._admitted(["_worker"], 7)
 
 
 def test_admission_gives_up_after_the_retry_budget(monkeypatch):
@@ -377,10 +379,10 @@ def test_admission_gives_up_after_the_retry_budget(monkeypatch):
     monkeypatch.setattr(
         microcosm_run,
         "_run_in_group",
-        lambda command: calls.append(command) or 71,
+        lambda command, lock_fd: calls.append(command) or 71,
     )
     with pytest.raises(subprocess.CalledProcessError):
-        microcosm_run._admitted(["_worker"])
+        microcosm_run._admitted(["_worker"], 7)
     assert len(calls) == microcosm_run.ADMISSION_RETRIES
 
 
@@ -456,6 +458,7 @@ def test_prepared_requires_the_certified_source_and_chunk_size(tmp_path):
     chunk = tmp_path / "chunk_0000.h5"
     chunk.write_bytes(b"x")
     manifest = {
+        "code_digest": code_digest(),
         "source_sha256": digest,
         "chunk_size": 8_000,
         "chunk_paths": [str(chunk)],
@@ -797,6 +800,7 @@ def test_resume_rejects_legacy_or_truncated_markers(tmp_path, us_bundle):
     manifest.write_text(
         json.dumps(
             {
+                "code_digest": code_digest(),
                 "source_sha256": "a" * 64,
                 "chunk_size": 1,
                 "chunk_count": 1,
@@ -826,6 +830,7 @@ def test_one_process_per_scenario_per_batch_and_only_stale_workers_rerun(
         path.write_bytes(bytes([i]))
         chunks.append({"path": str(path), "sha256": runner.sha256_file(path)})
     manifest = {
+        "code_digest": code_digest(),
         "source_sha256": us_bundle.datasets["new_default"].sha256,
         "chunk_size": 1,
         "chunk_count": 2,
@@ -835,7 +840,7 @@ def test_one_process_per_scenario_per_batch_and_only_stale_workers_rerun(
     (tmp_path / "chunk_manifest.json").write_text(json.dumps(manifest))
     launched = []
 
-    def fake_process(command):
+    def fake_process(command, lock_fd):
         assert "_worker" in command
         chunk = Path(command[command.index("--chunk") + 1])
         index = chunk.read_bytes()[0]

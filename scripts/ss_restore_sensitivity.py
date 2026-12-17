@@ -28,6 +28,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 
@@ -43,6 +44,7 @@ from ssi_asset_limits.microcosm_run import (
     _finished,
     _merge_scenarios,
     _read_marker,
+    _run_in_group,
     chunks_match,
     require_current_code,
     run_writer,
@@ -57,6 +59,7 @@ from ssi_asset_limits.microcosm_run import (
 from ssi_asset_limits.run_receipt import (
     RESTORE,
     VerifiedRun,
+    code_digest,
     open_run,
     write_receipt,
 )
@@ -153,32 +156,34 @@ def build_candidate(chunk_paths: list[str], destination: Path) -> dict | None:
     }
 
 
-def _run_scenario(candidate: Path, scenario: str, destination: Path) -> None:
-    subprocess.run(
-        [
-            "heavy",
-            "--mem",
-            "8",
-            "--",
-            sys.executable,
-            "-m",
-            "ssi_asset_limits.microcosm_run",
-            "_worker",
-            "--chunk",
-            str(candidate),
-            "--scenario",
-            scenario,
-            "--out-dir",
-            str(destination),
-        ],
-        check=True,
-    )
+def _run_scenario(
+    candidate: Path, scenario: str, destination: Path, lock_fd: int
+) -> None:
+    command = [
+        "heavy",
+        "--mem",
+        "8",
+        "--",
+        sys.executable,
+        "-m",
+        "ssi_asset_limits.microcosm_run",
+        "_worker",
+        "--chunk",
+        str(candidate),
+        "--scenario",
+        scenario,
+        "--out-dir",
+        str(destination),
+    ]
+    returncode = _run_in_group(command, lock_fd)
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def run_scenarios(
-    metadata: dict, out_dir: Path, *, run_missing: bool = False
+    metadata: dict, out_dir: Path, *, lock_fd: int | None = None
 ) -> tuple[dict, list[dict]]:
-    """Verify the candidate and workers, optionally running missing ones."""
+    """Verify the candidate and workers, running missing ones with a lock."""
     bundle_id, manifest_sha256 = verified_bundle(metadata)
     candidate = out_dir / CANDIDATE
     summary = _read_marker(out_dir / "candidate.json")
@@ -190,10 +195,10 @@ def run_scenarios(
     for scenario in SCENARIOS:
         destination = out_dir / "workers" / scenario
         path = destination / "receipt.json"
-        if run_missing and not worker_matches_code_and_path(
+        if lock_fd is not None and not worker_matches_code_and_path(
             _read_marker(path), candidate
         ):
-            _run_scenario(candidate, scenario, destination)
+            _run_scenario(candidate, scenario, destination, lock_fd)
         receipt = _finished(
             destination,
             candidate,
@@ -253,14 +258,16 @@ def splice(
     certified: Path, out_dir: Path, *, run_missing: bool = False
 ) -> None:
     """Hold both locks through the last read of the certified chunks."""
-    with run_writer(out_dir), open_run(certified) as base:
+    with run_writer(out_dir) as lock_fd, open_run(certified) as base:
         if not _prepare_candidate(base, out_dir):
             print("No affected households. Omitting restoration sensitivity.")
             return
         candidate, workers = run_scenarios(
-            base.metadata, out_dir, run_missing=run_missing
+            base.metadata, out_dir, lock_fd=lock_fd if run_missing else None
         )
-        require_current_code([base.receipt, *workers])
+        require_current_code([base.receipt, candidate, *workers])
+        if candidate["script_sha256"] != sha256_file(Path(__file__)):
+            raise ValueError("Candidate was prepared by another script")
         totals = _splice_tables(base, out_dir, workers)
         _write_metadata(base, out_dir, candidate, workers, totals)
         write_receipt(out_dir)
@@ -281,17 +288,40 @@ def _prepare_candidate(base: VerifiedRun, out_dir: Path) -> bool:
     if not chunks_match(diagnostics):
         raise ValueError("Certified source chunks failed verification")
     candidate = out_dir / CANDIDATE
-    if not candidate.exists():
-        marker = out_dir / "candidate.json"
-        marker.unlink(missing_ok=True)
-        summary = build_candidate(diagnostics["chunk_paths"], candidate)
+    marker = out_dir / "candidate.json"
+    previous = _read_marker(marker)
+    digest = code_digest()
+    script_sha256 = sha256_file(Path(__file__))
+    if (
+        candidate.is_file()
+        and previous.get("code_digest") == digest
+        and previous.get("script_sha256") == script_sha256
+    ):
+        # run_scenarios verifies the file against this marker before reuse.
+        return True
+
+    marker.unlink(missing_ok=True)
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=candidate.parent) as directory:
+        temporary = Path(directory) / candidate.name
+        summary = build_candidate(diagnostics["chunk_paths"], temporary)
         if summary is None:
+            candidate.unlink(missing_ok=True)
             return False
-        summary.update(
-            source_sha256=source_sha256,
-            bundle_manifest_sha256=release.source_sha256,
-        )
-        write_marker(marker, summary)
+        temporary.replace(candidate)
+    summary.update(
+        code_digest=digest,
+        script_sha256=script_sha256,
+        source_sha256=source_sha256,
+        bundle_manifest_sha256=release.source_sha256,
+    )
+    # Invalidate old inputs before committing the new marker so a crash
+    # here is safe to retry. Unchanged bytes can keep their workers.
+    for scenario in SCENARIOS:
+        path = out_dir / "workers" / scenario / "receipt.json"
+        if _read_marker(path).get("chunk_sha256") != summary["sha256"]:
+            path.unlink(missing_ok=True)
+    write_marker(marker, summary)
     return True
 
 

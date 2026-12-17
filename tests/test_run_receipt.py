@@ -1,9 +1,18 @@
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
 from ssi_asset_limits import run_receipt
+from ssi_asset_limits.microcosm_run import run_writer
 from ssi_asset_limits.run_receipt import (
     LegacyRun,
     RunBusy,
@@ -148,6 +157,103 @@ def test_a_writer_excludes_readers_and_other_writers(tmp_path):
     with open_run(run), open_run(run):
         with pytest.raises(RunBusy), run_lock(run, exclusive=True):
             pass
+
+
+def _coordinate():
+    """Run the real launch path in a disposable process, with no engine."""
+    from scripts import ss_restore_sensitivity as restore
+    from ssi_asset_limits import microcosm_run as runner
+
+    root, mode = Path(sys.argv[1]), sys.argv[2]
+    sys.executable = str(root / "sleeper")
+    out = root / "run"
+    if mode == "restore":
+        restore.open_run = lambda _: nullcontext(SimpleNamespace(metadata={}))
+        restore._prepare_candidate = lambda *_: True
+        restore.verified_bundle = lambda _: ("bundle", "manifest")
+        restore.verify_candidate = lambda *_: "digest"
+        restore.splice(root / "base", out, run_missing=True)
+    else:
+        runner._certified_release = lambda: SimpleNamespace(
+            bundle_id="bundle", source_sha256="manifest"
+        )
+        runner._provenance = lambda _: {"dataset_sha256": "source"}
+        runner.subprocess.check_output = lambda *a, **kw: ""
+        if mode == "_worker":
+            runner._prepared = lambda *_: {
+                "chunk_count": 1,
+                "chunk_paths": ["chunk.h5"],
+            }
+        runner.run(out, 1, None)
+
+
+@pytest.mark.parametrize("mode", ["_prepare", "_worker", "restore"])
+def test_child_holds_lock_after_coordinator_is_killed(tmp_path, mode):
+    heavy = tmp_path / "heavy"
+    heavy.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        "child = subprocess.Popen(sys.argv[sys.argv.index('--') + 1:])\n"
+        "sys.exit(child.wait())\n"
+    )
+    sleeper = tmp_path / "sleeper"
+    sleeper.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "root = Path(__file__).parent\n"
+        "(root / sys.argv[3]).touch()\n"
+        "for _ in range(1200):\n"
+        "    if (root / 'stop').exists(): break\n"
+        "    time.sleep(0.05)\n"
+    )
+    for executable in (heavy, sleeper):
+        executable.chmod(0o755)
+
+    run = tmp_path / "run"
+    ready = tmp_path / ("_worker" if mode == "restore" else mode)
+    path = f"{tmp_path}{os.pathsep}{os.environ['PATH']}"
+    coordinator = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "from tests.test_run_receipt import _coordinate; _coordinate()",
+            str(tmp_path),
+            mode,
+        ],
+        env={**os.environ, "PATH": path},
+    )
+    try:
+        deadline = time.monotonic() + 300
+        while not ready.exists():
+            assert coordinator.poll() is None
+            assert time.monotonic() < deadline, "child never started"
+            time.sleep(0.05)
+        coordinator.kill()
+        assert coordinator.wait(timeout=10) == -signal.SIGKILL
+        with pytest.raises(RunBusy), run_writer(run):
+            pass
+        with pytest.raises(RunBusy), open_run(run):
+            pass
+    finally:
+        (tmp_path / "stop").touch()
+        if coordinator.poll() is None:
+            coordinator.kill()
+            coordinator.wait(timeout=10)
+
+    # Allow the sleeper to exit and heavy to reap it and close its copy.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            with run_writer(run):
+                write_receipt(_run(tmp_path))
+            break
+        except RunBusy:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    with open_run(run):
+        pass
 
 
 def test_code_digest_follows_python_source_only(tmp_path):

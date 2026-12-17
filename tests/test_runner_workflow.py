@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ssi_asset_limits import microcosm_checks, reform
+from ssi_asset_limits import (
+    microcosm_checks,
+    microcosm_chunks,
+    reform,
+    run_receipt,
+)
 from ssi_asset_limits import microcosm_run as runner
 from ssi_asset_limits.run_receipt import (
     LegacyRun,
@@ -105,7 +110,7 @@ def build_workflow(tmp_path, monkeypatch, tables, scenario_values=None):
     )
     launched = []
 
-    def admitted(args):
+    def admitted(args, lock_fd):
         if args[0] == "_prepare":
             runner.prepare(
                 out, int(args[args.index("--chunk-size") + 1]), None
@@ -242,6 +247,61 @@ def interrupt_before_assembly(workflow, monkeypatch, size):
             runner.run(out, size, None)
     launched.clear()
     return out, launched
+
+
+def test_chunks_from_older_splitting_code_are_not_reused(
+    workflow, monkeypatch
+):
+    """The old splitter wrote age 99 for everyone before the interruption."""
+    split = microcosm_chunks.split_household_dataset
+
+    def old_split(*args):
+        manifest = split(*args)
+        for path in manifest["chunk_paths"]:
+            with pd.HDFStore(path, "a") as store:
+                people = store["person"]
+                people["age"] = 99
+                store.put("person", people, format="fixed")
+        return manifest
+
+    with monkeypatch.context() as old:
+        old.setattr(microcosm_chunks, "split_household_dataset", old_split)
+        for module in (runner, run_receipt):
+            old.setattr(module, "code_digest", lambda: "0" * 64)
+        out, _ = interrupt_before_assembly(workflow, old, 3)
+
+    runner.run(out, 3, None)
+    with open_run(out) as result:
+        assert result.receipt["code_digest"] == code_digest()
+        assert 99 not in result.table("persons.csv.gz").age.tolist()
+
+
+@pytest.mark.parametrize("missing_digest", [True, False])
+def test_resume_only_prepares_unverified_chunks(
+    workflow, monkeypatch, missing_digest
+):
+    out, launched = interrupt_before_assembly(workflow, monkeypatch, 3)
+    path = out / "chunk_manifest.json"
+    manifest = load_json(path)
+    chunk = Path(manifest["chunk_paths"][0])
+    original = chunk.stat()
+    if missing_digest:
+        manifest.pop("code_digest", None)
+        runner.write_marker(path, manifest)
+
+    prepared = []
+    prepare = runner.prepare
+
+    def record(*args):
+        prepared.append(args[0])
+        prepare(*args)
+
+    monkeypatch.setattr(runner, "prepare", record)
+    runner.run(out, 3, None)
+    assert prepared == ([out] if missing_digest else [])
+    assert launched == []
+    assert chunk.stat().st_mtime_ns == original.st_mtime_ns
+    assert load_json(path)["code_digest"] == code_digest()
 
 
 @pytest.mark.parametrize("stale", ["code_digest", "missing_digest", "chunk"])

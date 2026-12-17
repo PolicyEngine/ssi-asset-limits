@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
-from .microcosm_run import SCENARIOS, verified_bundle
+from .microcosm_run import SCENARIOS, sha256_file, verified_bundle
 from .run_receipt import RESTORE, TABLES, VerifiedRun
+
+RESTORE_SCRIPT = (
+    Path(__file__).resolve().parents[2]
+    / "scripts"
+    / "ss_restore_sensitivity.py"
+)
 
 
 def _digest(value) -> bool:
@@ -34,9 +41,19 @@ def verify_workers(run: VerifiedRun) -> tuple[str, str]:
     if variant == RESTORE:
         if len(chunks) < 2:
             raise ValueError("Missing certified chunks for restoration")
+        candidate = diagnostics.get("candidate")
+        if (
+            not isinstance(candidate, dict)
+            or candidate.get("code_digest") != code
+            or not RESTORE_SCRIPT.is_file()
+            or candidate.get("script_sha256") != sha256_file(RESTORE_SCRIPT)
+        ):
+            raise ValueError("Inconsistent restoration candidate code")
         chunks = chunks[-1:]
         variant = None
     else:
+        if "code_digest" not in diagnostics:
+            raise ValueError("Inconsistent preparation code_digest")
         prepared = diagnostics.get("chunks")
         if (
             not isinstance(prepared, list)

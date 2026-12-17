@@ -7,6 +7,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from scripts import ss_restore_sensitivity as restore
 from ssi_asset_limits import admin_checks, microcosm_run, run_receipt
 from ssi_asset_limits.comparators import OACT_LETTERS
 from ssi_asset_limits.microcosm_run import sha256_file
@@ -509,6 +510,8 @@ def set_candidate(diagnostics, path, households):
     digest = sha256_file(path)
     diagnostics["repaired_chunk"] = str(path)
     diagnostics["candidate"] = {
+        "code_digest": diagnostics["code_digest"],
+        "script_sha256": sha256_file(Path(restore.__file__)),
         "households": households,
         "sha256": digest,
         "source_sha256": PROVENANCE["dataset_sha256"],
