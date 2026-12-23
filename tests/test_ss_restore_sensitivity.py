@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -16,6 +17,15 @@ from tests.test_microcosm_run import (
     write_receipt,
     write_worker_tables,
 )
+
+
+def test_run_scenario_passes_lock_fd(tmp_path, monkeypatch):
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(restore, "_run_in_group", launch)
+    restore._run_scenario(tmp_path / "input.h5", "baseline", tmp_path, 13)
+    command, fd = launch.call_args.args
+    assert fd == 13
+    assert command[-2:] == ["--lock-fd", str(fd)]
 
 
 @pytest.fixture

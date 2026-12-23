@@ -1,15 +1,18 @@
 """Run-directory contract tests without importing or running the engine."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from ssi_asset_limits import microcosm_run, run_receipt
 from ssi_asset_limits.microcosm_run import (
     _calculate,
     assemble_run,
@@ -345,6 +348,85 @@ def test_execution_diagnostics_cannot_leak_into_provenance(tmp_path):
         write_run_metadata(tmp_path, extra, {})
 
 
+def snapshot(directory):
+    """Include empty directories and the digest and size of every file."""
+    return {
+        path.relative_to(directory): (
+            run_receipt.sha256_path(path) if path.is_file() else None
+        )
+        for path in directory.rglob("*")
+    }
+
+
+@pytest.fixture(params=["_prepare", "_worker"])
+def internal_mode(request, tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / run_receipt.LOCK_FILE).touch()
+    (run / "chunk_manifest.json").write_bytes(b"original manifest")
+    destination = run
+    args = ["runner", request.param]
+    target = Mock()
+    if request.param == "_worker":
+        destination = run / "workers" / "chunk_0000" / "baseline"
+        args += ["--chunk", "input.h5", "--scenario", "baseline"]
+        monkeypatch.setattr(microcosm_run, "run_worker", target)
+    else:
+        monkeypatch.setattr(microcosm_run, "prepare", target)
+    monkeypatch.setattr(sys, "argv", [*args, "--out-dir", str(destination)])
+    return run, target
+
+
+def test_internal_mode_requires_lock_fd(internal_mode, capsys):
+    run, target = internal_mode
+    before = snapshot(run)
+    with pytest.raises(SystemExit) as error:
+        microcosm_run.main()
+    assert error.value.code != 0
+    assert "runner, which holds the run's lock" in capsys.readouterr().err
+    target.assert_not_called()
+    assert snapshot(run) == before
+
+
+def test_internal_mode_rejects_outer_lock(internal_mode, capsys):
+    run, target = internal_mode
+    before = snapshot(run)
+    with run_receipt.run_lock(run.parent, exclusive=True) as fd:
+        sys.argv.extend(["--lock-fd", str(fd)])
+        with pytest.raises(SystemExit) as error:
+            microcosm_run.main()
+    assert error.value.code != 0
+    assert "does not refer to" in capsys.readouterr().err
+    target.assert_not_called()
+    assert snapshot(run) == before
+
+
+def test_internal_mode_rejects_competing_fd(internal_mode):
+    run, target = internal_mode
+    before = snapshot(run)
+    with run_receipt.run_lock(run, exclusive=True):
+        with (run / run_receipt.LOCK_FILE).open("r+b") as other:
+            sys.argv.extend(["--lock-fd", str(other.fileno())])
+            with pytest.raises(run_receipt.RunBusy):
+                microcosm_run.main()
+    target.assert_not_called()
+    assert snapshot(run) == before
+
+
+def test_internal_mode_accepts_inherited_lock(internal_mode):
+    run, target = internal_mode
+    with run_receipt.run_lock(run, exclusive=True) as fd:
+        with os.fdopen(os.dup(fd), "r+b") as inherited:
+            sys.argv.extend(["--lock-fd", str(inherited.fileno())])
+            microcosm_run.main()
+            target.assert_called_once()
+        with (
+            pytest.raises(run_receipt.RunBusy),
+            run_receipt.run_lock(run, exclusive=True),
+        ):
+            pass
+
+
 def test_admission_retries_only_gate_failures(monkeypatch):
     from ssi_asset_limits import microcosm_run
 
@@ -363,6 +445,7 @@ def test_admission_retries_only_gate_failures(monkeypatch):
         "--mem",
         str(microcosm_run.WORKER_MEM_GIB),
     ]
+    assert all(command[-2:] == ["--lock-fd", "7"] for command in calls)
 
     monkeypatch.setattr(
         microcosm_run, "_run_in_group", lambda command, lock_fd: 1

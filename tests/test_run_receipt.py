@@ -159,6 +159,16 @@ def test_a_writer_excludes_readers_and_other_writers(tmp_path):
             pass
 
 
+def test_shared_lock_on_legacy_run_excludes_first_writer(tmp_path):
+    run = _run(tmp_path)
+    with run_lock(run, exclusive=False), run_lock(run, exclusive=False):
+        with pytest.raises(RunBusy), run_lock(run, exclusive=True):
+            pass
+    assert not (run / run_receipt.LOCK_FILE).exists()
+    with run_lock(run, exclusive=True):
+        assert (run / run_receipt.LOCK_FILE).is_file()
+
+
 def _coordinate():
     """Run the real launch path in a disposable process, with no engine."""
     from scripts import ss_restore_sensitivity as restore

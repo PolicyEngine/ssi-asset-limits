@@ -43,6 +43,7 @@ from .run_receipt import (
     METADATA_FILE,
     RECEIPT_FILE,
     code_digest,
+    require_held_lock,
     run_lock,
     sha256_bytes,
     sha256_path,
@@ -775,6 +776,8 @@ def _admitted(arguments: list[str], lock_fd: int) -> None:
         "-m",
         "ssi_asset_limits.microcosm_run",
         *arguments,
+        "--lock-fd",
+        str(lock_fd),
     ]
     # heavy exits 71 when its queue could not be joined and 75 when it gave
     # up waiting; neither means the worker ran, so those are retried.
@@ -790,6 +793,8 @@ def _admitted(arguments: list[str], lock_fd: int) -> None:
 def _run_in_group(command: list[str], lock_fd: int) -> int:
     # Kill the group on a catchable interruption. On SIGKILL, heavy keeps
     # the writer lock while it waits for (or execs) the child.
+    # The child checks the descriptor. If a launcher closes inherited
+    # descriptors, the child refuses to write.
     process = subprocess.Popen(
         command, start_new_session=True, pass_fds=(lock_fd,)
     )
@@ -899,7 +904,7 @@ def run_writer(out_dir: Path) -> Iterator[int]:
     """Exclude other writers from the completion check through the receipt."""
     out_dir.mkdir(parents=True, exist_ok=True)
     with run_lock(out_dir, exclusive=True) as lock_fd:
-        assert lock_fd is not None  # Only read-only readers can skip locking.
+        assert lock_fd is not None  # Writers always lock the file.
         if (out_dir / METADATA_FILE).exists():
             raise ValueError("out-dir already contains a completed run")
         # A leftover receipt without metadata cannot describe the new run.
@@ -1040,6 +1045,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", choices=("_prepare", "_worker"))
     parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--lock-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--chunk-size", type=int, default=8_000)
     parser.add_argument("--cached-dataset", type=Path)
     parser.add_argument("--chunk", type=Path)
@@ -1051,6 +1057,16 @@ def main() -> None:
     )
     args = parser.parse_args()
     args.out_dir = args.out_dir.resolve()
+    if args.mode is not None:
+        if args.lock_fd is None:
+            parser.error(
+                "_prepare and _worker require --lock-fd and are started "
+                "by the runner, which holds the run's lock"
+            )
+        try:
+            require_held_lock(args.out_dir, args.lock_fd)
+        except (OSError, ValueError, OverflowError) as error:
+            parser.error(str(error))
     if args.mode == "_prepare":
         prepare(args.out_dir, args.chunk_size, args.cached_dataset)
     elif args.mode == "_worker":

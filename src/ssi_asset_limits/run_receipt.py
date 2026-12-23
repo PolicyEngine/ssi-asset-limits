@@ -22,13 +22,13 @@ tables may be read for diagnostics but it cannot approve or be published.
 
 from __future__ import annotations
 
-import errno
 import fcntl
 import hashlib
 import json
 import os
+import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -92,40 +92,60 @@ def code_digest(package: Path = PACKAGE) -> str:
     return digest.hexdigest()
 
 
+def _flock(fd: int, run_dir: Path, *, exclusive: bool) -> None:
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RunBusy(
+            f"{run_dir} is locked by another process. A process left over "
+            "from an interrupted run may still be working. The lock "
+            "clears when that process ends."
+        ) from None
+
+
+def require_held_lock(out_dir: Path, fd: int) -> None:
+    """Check the inherited descriptor before a preparation or worker starts."""
+    out_dir = Path(out_dir).resolve()
+    for directory in (out_dir, *out_dir.parents):
+        path = directory / LOCK_FILE
+        try:
+            lock = os.stat(path)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(lock.st_mode) or not os.path.samestat(
+            os.fstat(fd), lock
+        ):
+            raise ValueError(f"--lock-fd {fd} does not refer to {path}")
+        # Reasserting the lock on the same open file description succeeds.
+        _flock(fd, directory, exclusive=True)
+        return
+    raise ValueError(f"No {LOCK_FILE} in {out_dir} or its parents")
+
+
 @contextmanager
 def run_lock(run_dir: Path, *, exclusive: bool) -> Iterator[int | None]:
-    """Hold the run's advisory lock; never wait for it.
+    """Take a nonblocking exclusive writer or shared reader lock.
 
-    Writers take it exclusively for the whole run, readers shared. A held
-    lock raises ``RunBusy`` rather than blocking. A read-only directory
-    without a lock file cannot be being written, so a shared lock is then
-    skipped. Writers pass the descriptor to children. Closing our copy
-    leaves the flock in force until the last copy is closed.
+    Writers pass the descriptor to children. Closing our copy leaves the
+    flock in force until the last copy is closed.
     """
     path = Path(run_dir) / LOCK_FILE
-    try:
-        handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError as error:
-        if exclusive or error.errno not in (errno.EACCES, errno.EROFS):
-            raise
-        if path.exists():
-            handle = os.open(path, os.O_RDONLY)
-        else:
-            yield
-            return
-    try:
-        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RunBusy(
-                f"{run_dir} is locked by another process. A process left over "
-                "from an interrupted run may still be working. The lock "
-                "clears when that process ends."
-            ) from None
+    with ExitStack() as stack:
+        if not path.exists():
+            # Readers of older runs must not create a file. Serialize the
+            # first writer with those readers, then recheck under the lock.
+            directory = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, directory)
+            _flock(directory, run_dir, exclusive=exclusive)
+            if not exclusive and not path.exists():
+                yield None
+                return
+        flags = os.O_RDWR | os.O_CREAT if exclusive else os.O_RDONLY
+        handle = os.open(path, flags, 0o644)
+        stack.callback(os.close, handle)
+        _flock(handle, run_dir, exclusive=exclusive)
         yield handle
-    finally:
-        os.close(handle)
 
 
 def _write_atomic(path: Path, data: dict) -> None:

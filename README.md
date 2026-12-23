@@ -57,6 +57,9 @@ The run excludes health benefits from household income, so no published
 output depends on other households and batching gives the same answer as a
 single run. Each worker is admitted with 18 GB of memory.
 
+`python -m ssi_asset_limits.microcosm_checks RUN` prints the checks report
+and saves it only if you name a folder outside the run with `--out-dir`.
+
 The admin checks, gate and publisher verify the finished run's receipt
 under a shared lock. It covers the run metadata, the three assembled tables
 and every input chunk. Each tool computes its own checks from those inputs.
@@ -138,9 +141,9 @@ producing a run, not tampering. They must catch:
 - stale, partial or interrupted files, including a later partial rerun that
   overwrites one table;
 - a resume that mixes code revisions, bundles or chunks;
-- two processes writing one run, including a preparation or worker left
-  running after its coordinator was killed. A retry is refused until that
-  process ends;
+- two processes writing one run. The runner's preparation and worker modes
+  refuse to start without the run's lock. If the coordinator is killed,
+  a retry is refused until the last child exits;
 - arithmetic that moves a value across a limit;
 - malformed, repeated or out-of-range data;
 - a run that leaves out part of the certified population, or an engine

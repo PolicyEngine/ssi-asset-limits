@@ -174,6 +174,8 @@ def _run_scenario(
         scenario,
         "--out-dir",
         str(destination),
+        "--lock-fd",
+        str(lock_fd),
     ]
     returncode = _run_in_group(command, lock_fd)
     if returncode:
