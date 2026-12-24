@@ -1,0 +1,257 @@
+{
+  "comparability": "SSA counts people in current-payment status in December 2024; the model counts people with a positive annual benefit in 2024, which runs somewhat above a December count. The CPS ASEC asks income only of people 15 and over, so child beneficiaries under 15 (within SSA's 3.8M children) enter the model only through imputation. ACS counts the 2024 resident population; the model's household universe follows the CPS ASEC. The release neither calibrates to these diagnostics nor gates on them, and they match neither the population nor the period exactly.",
+  "enforced": false,
+  "living_alone_65_plus": {
+    "benchmark": {
+      "adults_65_plus": 59418120,
+      "lives_alone": 15784869,
+      "source": "ACS 2024 1-year, table B09021, national",
+      "source_url": "https://api.census.gov/data/2024/acs/acs1?get=group(B09021)&for=us:1",
+      "universe": "adults 18+ in households, 65 years and over"
+    },
+    "benchmark_share": 0.26565749640008807,
+    "difference_percentage_points": -8.762444788613747,
+    "measure": "people 65+ who are the only person in their household",
+    "share": 0.1780330485139506,
+    "weighted_people_65_plus": 61191317.238234326
+  },
+  "marital_status_65_plus": {
+    "benchmark": {
+      "married": "now married, spouse present or absent (not separated)",
+      "source": "ACS 2024 1-year, table B12002, national",
+      "source_url": "https://api.census.gov/data/2024/acs/acs1?get=group(B12002)&for=us:1",
+      "universe": "population 15 years and over, 65+ cells"
+    },
+    "by_sex": [
+      {
+        "benchmark_people": 27683311,
+        "sex": "male",
+        "statuses": [
+          {
+            "benchmark_share": 0.6793725649363257,
+            "difference_percentage_points": 11.25779002452676,
+            "share": 0.7919504651815933,
+            "status": "married"
+          },
+          {
+            "benchmark_share": 0.10240025118382697,
+            "difference_percentage_points": -3.0436868925975302,
+            "share": 0.07196338225785166,
+            "status": "widowed"
+          },
+          {
+            "benchmark_share": 0.13262539296690343,
+            "difference_percentage_points": -5.403369523211249,
+            "share": 0.07859169773479094,
+            "status": "divorced"
+          },
+          {
+            "benchmark_share": 0.012999456604016767,
+            "difference_percentage_points": -0.36876195511679166,
+            "share": 0.00931183705284885,
+            "status": "separated"
+          },
+          {
+            "benchmark_share": 0.07260233430892714,
+            "difference_percentage_points": -2.4419716536012075,
+            "share": 0.04818261777291506,
+            "status": "never_married"
+          }
+        ],
+        "weighted_people": 29008219.844541997,
+        "weighted_people_unknown_status": 0.0
+      },
+      {
+        "benchmark_people": 33561972,
+        "sex": "female",
+        "statuses": [
+          {
+            "benchmark_share": 0.46442968249899025,
+            "difference_percentage_points": 16.06663909009452,
+            "share": 0.6250960733999354,
+            "status": "married"
+          },
+          {
+            "benchmark_share": 0.2839932349624748,
+            "difference_percentage_points": -8.763751162586168,
+            "share": 0.19635572333661314,
+            "status": "widowed"
+          },
+          {
+            "benchmark_share": 0.17264173273251046,
+            "difference_percentage_points": -5.3915979196205015,
+            "share": 0.11872575353630545,
+            "status": "divorced"
+          },
+          {
+            "benchmark_share": 0.011704824734374964,
+            "difference_percentage_points": -0.06954724564798426,
+            "share": 0.011009352277895122,
+            "status": "separated"
+          },
+          {
+            "benchmark_share": 0.06723052507164955,
+            "difference_percentage_points": -1.8417427622398717,
+            "share": 0.04881309744925083,
+            "status": "never_married"
+          }
+        ],
+        "weighted_people": 32183097.39369233,
+        "weighted_people_unknown_status": 0.0
+      },
+      {
+        "benchmark_people": 61245283,
+        "sex": "all",
+        "statuses": [
+          {
+            "benchmark_share": 0.561585420382497,
+            "difference_percentage_points": 14.260927513053435,
+            "share": 0.7041946955130314,
+            "status": "married"
+          },
+          {
+            "benchmark_share": 0.20191189254525937,
+            "difference_percentage_points": -6.452532594278695,
+            "share": 0.13738656660247242,
+            "status": "widowed"
+          },
+          {
+            "benchmark_share": 0.15455405765697908,
+            "difference_percentage_points": -5.4854165410941915,
+            "share": 0.09969989224603716,
+            "status": "divorced"
+          },
+          {
+            "benchmark_share": 0.012290007705573015,
+            "difference_percentage_points": -0.2085375722321781,
+            "share": 0.010204631983251234,
+            "status": "separated"
+          },
+          {
+            "benchmark_share": 0.0696586217096915,
+            "difference_percentage_points": -2.114440805448385,
+            "share": 0.04851421365520765,
+            "status": "never_married"
+          }
+        ],
+        "weighted_people": 61191317.238234326,
+        "weighted_people_unknown_status": 0.0
+      }
+    ],
+    "measure": "A_MARITL (CPS ASEC marital status)"
+  },
+  "period": 2024,
+  "release_id": "populace-us-2024-3b3de63-12693b9db03d-20261127T193416Z",
+  "schema_version": 1,
+  "social_security_beneficiaries": {
+    "benchmark": {
+      "by_component": "Table 2 beneficiaries grouped as the release's SSA payment targets: retired workers; disabled workers; survivors; spouses and children of retired and disabled workers",
+      "people": "Table 1: Social Security only plus both Social Security and SSI",
+      "source": "SSA Monthly Statistical Snapshot, December 2024",
+      "source_url": "https://www.ssa.gov/policy/docs/quickfacts/stat_snapshot/2024-12.html",
+      "table_2_total": 68456000
+    },
+    "by_age": [
+      {
+        "age_group": "all",
+        "benchmark_people": 68055000,
+        "relative_difference": -0.0357879688680115,
+        "weighted_beneficiaries": 65619449.77868748
+      },
+      {
+        "age_group": "65_plus",
+        "benchmark_people": 54998000,
+        "relative_difference": -0.07472467877345434,
+        "weighted_beneficiaries": 50888292.11681756
+      },
+      {
+        "age_group": "under_65",
+        "benchmark_people": 13057000,
+        "relative_difference": 0.12821916687370183,
+        "weighted_beneficiaries": 14731157.661869925
+      }
+    ],
+    "by_component": [
+      {
+        "benchmark_beneficiaries": 51773000,
+        "benchmark_types": {
+          "retired_workers": 51773000
+        },
+        "component": "social_security_retirement",
+        "relative_difference": 0.10428257944808306,
+        "weighted_people_with_component": 57172021.985765606,
+        "weighted_people_with_only_this_component": 50315038.368026495
+      },
+      {
+        "benchmark_beneficiaries": 7231000,
+        "benchmark_types": {
+          "disabled_workers": 7231000
+        },
+        "component": "social_security_disability",
+        "relative_difference": 0.7998741584247278,
+        "weighted_people_with_component": 13014890.039569207,
+        "weighted_people_with_only_this_component": 6157906.421830086
+      },
+      {
+        "benchmark_beneficiaries": 5786000,
+        "benchmark_types": {
+          "children_of_deceased_workers": 2051000,
+          "disabled_widowers": 196000,
+          "nondisabled_widowers": 3434000,
+          "parents_of_deceased_workers": 1000,
+          "widowed_mothers_and_fathers": 104000
+        },
+        "component": "social_security_survivors",
+        "relative_difference": 0.4129065552337341,
+        "weighted_people_with_component": 8175077.328582386,
+        "weighted_people_with_only_this_component": 1318093.710843265
+      },
+      {
+        "benchmark_beneficiaries": 3667000,
+        "benchmark_types": {
+          "children_of_disabled_workers": 1005000,
+          "children_of_retired_workers": 714000,
+          "spouses_of_disabled_workers": 86000,
+          "spouses_of_retired_workers": 1862000
+        },
+        "component": "social_security_dependents",
+        "relative_difference": 1.1348271824345884,
+        "weighted_people_with_component": 7828411.277987635,
+        "weighted_people_with_only_this_component": 971427.6602485145
+      }
+    ],
+    "measure": "people with any positive Social Security component"
+  },
+  "social_security_component_structure": {
+    "note": "The CPS-carried split assigns each reporter's whole benefit to one component, so a positive count points to imputed records spread across components. Dual entitlement exists (SSA Table 2 counts a dually entitled beneficiary under each benefit), so this is not an exact entitlement check.",
+    "people_by_positive_component_count": {
+      "0": {
+        "records": 716130,
+        "weighted_people": 274504382.4566017
+      },
+      "1": {
+        "records": 148109,
+        "weighted_people": 58762466.16094836
+      },
+      "2": {
+        "records": 0,
+        "weighted_people": 0.0
+      },
+      "3": {
+        "records": 0,
+        "weighted_people": 0.0
+      },
+      "4": {
+        "records": 20749,
+        "weighted_people": 6856983.6177391205
+      }
+    },
+    "records_with_multiple_components": 20749,
+    "share_of_beneficiaries_with_multiple_components": 0.10449620715908835,
+    "weighted_people_with_multiple_components": 6856983.6177391205
+  },
+  "status": "available",
+  "target_role": "validation",
+  "used_for_calibration": false,
+  "weight_basis": "person's calibrated household_weight"
+}

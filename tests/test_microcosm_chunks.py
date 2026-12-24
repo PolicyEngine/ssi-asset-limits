@@ -1,3 +1,5 @@
+import math
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -112,6 +114,51 @@ def test_split_preserves_every_table_period_ids_indexes_and_values(
                 pd.testing.assert_series_equal(original[key], value)
             else:
                 pd.testing.assert_frame_equal(original[key], value)
+
+
+@pytest.mark.parametrize(
+    "damage", ["truncated", "weight", "dtype", "period_name", "extra_table"]
+)
+def test_split_repairs_only_damaged_chunks(tmp_path, damage):
+    source = tmp_path / "source.h5"
+    write_source(source, synthetic_tables())
+    output = tmp_path / "chunks"
+    manifest = split_household_dataset(source, output, 2)
+    good, bad = map(Path, manifest["chunk_paths"])
+    original = good.read_bytes()
+    # Detect a rewrite even if two quick HDF writes happen to be identical.
+    os.utime(good, (1, 1))
+    with pd.HDFStore(bad, "r") as store:
+        expected = {key: store[key] for key in store.keys()}
+    if damage == "truncated":
+        bad.write_bytes(b"interrupted")
+    else:
+        with pd.HDFStore(bad, "a") as store:
+            if damage == "weight":
+                people = store["/person"]
+                people["person_weight"] = math.nextafter(7.0, math.inf)
+                store.put("/person", people)
+            elif damage == "dtype":
+                store.put("/person", store["/person"].astype({"age": "int64"}))
+            elif damage == "period_name":
+                store.put(
+                    "/_time_period", store["/_time_period"].rename("old")
+                )
+            else:
+                store.put("/stale", store["/metadata"])
+
+    assert split_household_dataset(source, output, 2) == manifest
+    assert good.stat().st_mtime == 1
+    assert good.read_bytes() == original
+    with pd.HDFStore(bad, "r") as store:
+        assert set(store.keys()) == expected.keys()
+        for key, value in expected.items():
+            if isinstance(value, pd.Series):
+                pd.testing.assert_series_equal(store[key], value)
+            else:
+                pd.testing.assert_frame_equal(
+                    store[key], value, check_exact=True
+                )
 
 
 @pytest.mark.parametrize("entity", NESTED_ENTITIES)

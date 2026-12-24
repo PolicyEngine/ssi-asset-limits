@@ -1,8 +1,10 @@
 import json
+import sys
 
 import pandas as pd
 import pytest
 
+from ssi_asset_limits import microcosm_checks, run_receipt
 from ssi_asset_limits.microcosm_checks import (
     _aligned_diagnostics,
     baseline_checks,
@@ -12,6 +14,7 @@ from ssi_asset_limits.microcosm_checks import (
     reform_checks,
     write_checks,
 )
+from tests.test_microcosm_run import snapshot
 
 
 def frames():
@@ -287,19 +290,101 @@ def test_monotonicity_no_loss_outputs_empty_case_file_schema():
         assert scenario["annual_ssi_loss"] == 0
 
 
-def test_saved_checks_roundtrip(tmp_path):
+@pytest.fixture
+def saved_run(tmp_path):
+    run = tmp_path / "run"
+    run.mkdir()
     persons, households, diagnostics = frames()
-    persons.to_csv(tmp_path / "persons.csv.gz", index=False)
-    households.to_csv(tmp_path / "households.csv.gz", index=False)
-    diagnostics.to_csv(tmp_path / "persons_diagnostics.csv.gz", index=False)
-    (tmp_path / "run_metadata.json").write_text(json.dumps(metadata()))
-    report = write_checks(tmp_path)
-    saved = json.loads((tmp_path / "checks.json").read_text())
+    persons.to_csv(run / "persons.csv.gz", index=False)
+    households.to_csv(run / "households.csv.gz", index=False)
+    diagnostics.to_csv(run / "persons_diagnostics.csv.gz", index=False)
+    (run / "run_metadata.json").write_text(json.dumps(metadata()))
+    return run
+
+
+def test_saved_checks_roundtrip(saved_run):
+    with run_receipt.run_lock(saved_run, exclusive=True):
+        report = write_checks(saved_run)
+    saved = json.loads((saved_run / "checks.json").read_text())
     assert saved == report
-    text = (tmp_path / "checks.txt").read_text()
+    text = (saved_run / "checks.txt").read_text()
     assert "A total: 160 recipients" in text
     assert "E ten_twenty SSI declines: 1 person rows" in text
-    assert (tmp_path / "monotonicity_cases.csv.gz").exists()
+    assert (saved_run / "monotonicity_cases.csv.gz").exists()
     assert saved["B_reform_deltas"]["no_limit"]["annual_ssi_change"][
         "value"
     ] == (140_000)
+
+
+def test_checks_save_only_outside_run(
+    saved_run, tmp_path, monkeypatch, capsys
+):
+    out = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys, "argv", ["checks", str(saved_run), "--out-dir", str(out)]
+    )
+    before = snapshot(saved_run)
+    microcosm_checks.main()
+    assert snapshot(saved_run) == before
+    assert {path.name for path in out.iterdir()} == {
+        "checks.json",
+        "checks.txt",
+        "monotonicity_cases.csv.gz",
+    }
+    assert (out / "checks.txt").read_text() == capsys.readouterr().out
+    assert "A_baseline" in json.loads((out / "checks.json").read_text())
+    assert "cause" in pd.read_csv(out / "monotonicity_cases.csv.gz")
+
+
+def test_checks_replace_links_without_writing_through_them(
+    saved_run, tmp_path, monkeypatch
+):
+    out = tmp_path / "reports"
+    out.mkdir()
+    (out / "checks.txt").symlink_to(saved_run / "checks.txt")
+    monkeypatch.setattr(
+        sys, "argv", ["checks", str(saved_run), "--out-dir", str(out)]
+    )
+    before = snapshot(saved_run)
+    microcosm_checks.main()
+    assert snapshot(saved_run) == before
+    assert "A total: 160 recipients" in (out / "checks.txt").read_text()
+
+
+@pytest.mark.parametrize("relative", [".", "workers/baseline"])
+def test_checks_refuse_output_in_run(
+    saved_run, tmp_path, monkeypatch, relative
+):
+    alias = tmp_path / "alias"
+    alias.symlink_to(saved_run, target_is_directory=True)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["checks", str(saved_run), "--out-dir", str(alias / relative)],
+    )
+    before = snapshot(saved_run)
+    with pytest.raises(SystemExit) as error:
+        microcosm_checks.main()
+    assert error.value.code != 0
+    assert snapshot(saved_run) == before
+
+
+def test_checks_refuse_busy_run(saved_run, tmp_path, monkeypatch):
+    out = tmp_path / "reports"
+    monkeypatch.setattr(
+        sys, "argv", ["checks", str(saved_run), "--out-dir", str(out)]
+    )
+    with run_receipt.run_lock(saved_run, exclusive=True):
+        before = snapshot(tmp_path)
+        with pytest.raises(run_receipt.RunBusy):
+            microcosm_checks.main()
+        assert snapshot(tmp_path) == before
+
+
+def test_checks_default_to_stdout(saved_run, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["checks", str(saved_run)])
+    before = snapshot(tmp_path)
+    microcosm_checks.main()
+    assert snapshot(tmp_path) == before
+    assert "A total: 160 recipients" in capsys.readouterr().out

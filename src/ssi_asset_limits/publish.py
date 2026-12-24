@@ -21,12 +21,13 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from .admin_checks import CODE_STATE_FILE, FINGERPRINT_FILE, run_fingerprint
+from . import admin_checks, microcosm_run
 from .calculators import CBPP_AGE_GROUPS, RESOURCE_BINS
 from .comparators import (
     CBPP_CITATION,
@@ -40,6 +41,15 @@ from .comparators import (
 )
 from .microcosm_run import code_state, is_flag
 from .precision import scenario_precision
+from .run_receipt import (
+    RECEIPT_FILE,
+    RESTORE,
+    VerifiedRun,
+    expected_chunks,
+    open_run,
+    sha256_path,
+)
+from .run_validation import verify_workers
 
 BASELINE = "baseline"
 
@@ -241,9 +251,11 @@ def scenario_resource_bins(persons: pd.DataFrame, key: str) -> list[dict]:
     w = persons["person_weight"]
     resources = persons["ssi_countable_resources"]
     change = persons[f"ssi_{key}"] - persons[f"ssi_{BASELINE}"]
+    memberships = np.zeros(len(persons), dtype=int)
     rows = []
     for resource_bin in RESOURCE_BINS:
         mask = resource_bin.mask(resources)
+        memberships += mask.to_numpy(dtype=bool, na_value=False)
         people = _wsum(w, mask)
         added = _wsum(w, change.where(mask, 0.0))
         rows.append(
@@ -254,6 +266,8 @@ def scenario_resource_bins(persons: pd.DataFrame, key: str) -> list[dict]:
                 "average_gain": 0.0 if people == 0 else added / people,
             }
         )
+    if (memberships != 1).any():
+        raise ValueError("each person must belong to exactly one resource bin")
     return rows
 
 
@@ -405,7 +419,8 @@ def build_results(
 def write_outputs(results: dict, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "results.json").write_text(
-        json.dumps(results, indent=2, ensure_ascii=False) + "\n"
+        json.dumps(results, indent=2, ensure_ascii=False, allow_nan=False)
+        + "\n"
     )
     for scenario in results["scenarios"]:
         for table in ("summary", "by_age", "resource_bins"):
@@ -461,21 +476,15 @@ HELD_OUT_TABLES = {
 }
 
 
-def held_out_checks(checks_dir: Path, run_dir: Path) -> dict:
-    """Tables written by ``admin_checks`` for the same run, for the page.
-
-    Refuses tables whose recorded run outputs differ from ``run_dir``'s.
-    """
-
-    recorded = json.loads((checks_dir / FINGERPRINT_FILE).read_text())
-    if recorded != run_fingerprint(run_dir):
-        raise ValueError(
-            f"{checks_dir} was computed from a different run than {run_dir}"
-        )
+def held_out_checks(run: VerifiedRun) -> dict:
+    """Recompute from the estimate's inputs, rounding exact counts for JSON."""
+    tables = admin_checks.compute_checks(run)
     return {
-        name: pd.read_csv(checks_dir / f"{name}.csv")[columns].to_dict(
-            orient="records"
+        name: tables[name][columns]
+        .map(
+            lambda value: float(value) if isinstance(value, Decimal) else value
         )
+        .to_dict(orient="records")
         for name, columns in HELD_OUT_TABLES.items()
     }
 
@@ -512,7 +521,7 @@ def _deeming_description(metadata: dict) -> str:
 
 
 SENSITIVITY_LABELS = {
-    "restore_cps_social_security": (
+    RESTORE: (
         "Social Security that the population file erased, restored",
         _restore_description,
     ),
@@ -547,90 +556,100 @@ def check_sensitivity(
     main_metadata: dict,
     run_dir: Path,
 ) -> None:
-    """A sensitivity run must be the published run's population.
+    """Require the published run's bundle and population.
 
     Every person must carry the published weight. A spliced rerun (one with
     a ``candidate``) may differ from the published run only in the
     households it reran.
     """
 
-    for key in ("dataset_sha256", "model_version", "analysis_year"):
+    expected_chunks(metadata)
+    certified = microcosm_run.verified_bundle(main_metadata)
+    if microcosm_run.verified_bundle(metadata) != certified:
+        raise ValueError("sensitivity run used a different certified bundle")
+    for key in (
+        "dataset_sha256",
+        "dataset_build_id",
+        "model_version",
+        "analysis_year",
+    ):
         if metadata["provenance"][key] != main_metadata["provenance"][key]:
             raise ValueError(f"sensitivity run differs in {key}")
     if set(persons["person_id"]) != set(main_persons["person_id"]):
         raise ValueError("sensitivity run has different people")
-    shared = [
-        column
-        for column in main_persons.columns
-        if column in persons.columns and column != "person_id"
-    ]
     main = main_persons.set_index("person_id").sort_index()
     variant = persons.set_index("person_id").sort_index()
-    if not np.allclose(
-        variant["person_weight"], main["person_weight"], rtol=1e-12, atol=0
-    ):
+    if not variant["person_weight"].eq(main["person_weight"]).all():
         raise ValueError("sensitivity run has different person weights")
-    candidate = metadata["diagnostics"].get("candidate")
-    if candidate is not None:
+    diagnostics = metadata["diagnostics"]
+    if diagnostics["variant"] == RESTORE:
+        candidate = diagnostics.get("candidate")
+        if not isinstance(candidate, dict):
+            raise ValueError(f"{run_dir}: missing candidate metadata")
+        workers = diagnostics["workers"]
+        expected = set(microcosm_run.SCENARIOS)
+        scenarios = {worker.get("scenario") for worker in workers}
+        if len(workers) != len(expected) or scenarios != expected:
+            raise ValueError("spliced rerun needs one worker per scenario")
+        repaired = Path(diagnostics["repaired_chunk"])
+        digest = microcosm_run.verify_candidate(
+            repaired, candidate, main_metadata
+        )
+        if any(worker.get("chunk_sha256") != digest for worker in workers):
+            raise ValueError("spliced rerun candidate SHA-256 mismatch")
         # Every column, flags included, may differ only in reran households.
-        changed = pd.Series(False, index=main.index)
-        for column in shared:
-            if np.issubdtype(main[column].dtype, np.number):
-                changed |= ~np.isclose(
-                    variant[column].to_numpy(dtype=float),
-                    main[column].to_numpy(dtype=float),
-                )
-            else:
-                changed |= variant[column].astype(str) != main[column].astype(
-                    str
-                )
+        shared = main.columns.intersection(variant.columns)
+        changed = main[shared].ne(variant[shared]).any(axis=1)
         households = set(main.loc[changed, "household_id"])
         if len(households) > candidate["households"]:
             raise ValueError(
                 f"spliced rerun changes {len(households)} households, more "
                 f"than the {candidate['households']} it reran"
             )
-        if not households <= _reran_households(metadata, run_dir):
+        with pd.HDFStore(repaired, "r") as store:
+            reran = set(store["/household"]["household_id"])
+        if not households <= reran:
             raise ValueError(
                 "spliced rerun changes households it did not rerun"
             )
 
 
-def _reran_households(metadata: dict, run_dir: Path) -> set:
-    """Household ids in a spliced rerun's repaired chunk.
-
-    The chunk lives in the rerun's own directory; the recorded path is
-    tried as written, then under ``run_dir``. Without it, which households
-    changed cannot be checked, so publishing stops.
-    """
-    recorded = Path(metadata["diagnostics"]["repaired_chunk"])
-    for path in (recorded, run_dir / "chunks" / recorded.name):
-        if path.exists():
-            with pd.HDFStore(path, "r") as store:
-                return set(store["/household"]["household_id"])
-    raise ValueError(f"{run_dir}: repaired chunk {recorded.name} is missing")
+def _tables(run: VerifiedRun) -> tuple[pd.DataFrame, pd.DataFrame]:
+    verify_workers(run)
+    persons = run.table("persons.csv.gz")
+    households = run.table("households.csv.gz")
+    diagnostics = run.table("persons_diagnostics.csv.gz")
+    microcosm_run.validate_run_frames(persons, households, diagnostics)
+    if run.variant is not None:
+        # Sensitivities shown beside the estimate do not run compute_checks.
+        admin_checks.align_diagnostics(persons, diagnostics)
+    return persons, households
 
 
 def sensitivity(
     run_dir: Path,
-    main_persons: pd.DataFrame | None = None,
-    main_metadata: dict | None = None,
+    main_persons: pd.DataFrame,
+    main_metadata: dict,
 ) -> dict:
     """Headline rows of one sensitivity run, for comparison on the page."""
 
-    persons = pd.read_csv(run_dir / "persons.csv.gz")
-    metadata = json.loads((run_dir / "run_metadata.json").read_text())
-    if main_persons is not None:
+    with open_run(run_dir) as run:
+        variant = run.variant
+        if variant not in SENSITIVITY_LABELS:
+            raise ValueError(f"{run_dir} is not a sensitivity run")
+        persons, _ = _tables(run)
+        metadata = run.metadata
         check_sensitivity(
             persons, metadata, main_persons, main_metadata, run_dir
         )
+        digest, _ = sha256_path(run.directory / RECEIPT_FILE)
     diagnostics = metadata["diagnostics"]
-    variant = diagnostics["variant"]
     label, describe = SENSITIVITY_LABELS[variant]
     provenance = {
         key: metadata["provenance"].get(key) for key in SENSITIVITY_PROVENANCE
     }
     provenance["variant"] = variant
+    provenance["run_receipt_sha256"] = digest
     provenance["variant_source_sha256"] = diagnostics.get(
         "variant_source_sha256"
     )
@@ -670,32 +689,44 @@ def publish(
     run_dir: Path,
     out_dir: Path,
     allow_variant: bool = False,
-    checks_dir: Path | None = None,
     sensitivity_dirs: list[Path] | None = None,
 ) -> dict:
-    persons = pd.read_csv(run_dir / "persons.csv.gz")
-    households = pd.read_csv(run_dir / "households.csv.gz")
-    metadata = json.loads((run_dir / "run_metadata.json").read_text())
-    variant = metadata.get("diagnostics", {}).get("variant")
-    if variant is not None and not allow_variant:
-        raise ValueError(
-            f"{run_dir} is a sensitivity run ({variant}), not the certified "
-            "engine; pass --allow-variant and an output directory other than "
-            "public/data to tabulate it"
-        )
-    results = build_results(persons, households, metadata)
-    results["published_with"] = {"publisher": code_state()}
-    if checks_dir is not None:
-        results["held_out_checks"] = held_out_checks(checks_dir, run_dir)
-        state = checks_dir / CODE_STATE_FILE
-        if state.exists():
-            results["published_with"]["admin_checks"] = json.loads(
-                state.read_text()
-            )
-    if sensitivity_dirs:
-        results["sensitivities"] = [
-            sensitivity(path, persons, metadata) for path in sensitivity_dirs
-        ]
+    with open_run(run_dir) as run:
+        if run.variant is not None:
+            root = Path(__file__).resolve().parents[2]
+            protected = {
+                (root / "public/data").resolve(),
+                Path("public/data").resolve(),
+            }
+            if not allow_variant or out_dir.resolve() in protected:
+                raise ValueError(
+                    f"{run_dir} is a sensitivity run ({run.variant}). "
+                    "To tabulate it, pass --allow-variant and an output "
+                    "directory other than public/data"
+                )
+        persons, households = _tables(run)
+        results = build_results(persons, households, run.metadata)
+        if run.variant is not None:
+            provenance = results["provenance"]
+            provenance["variant"] = run.variant
+            source = run.metadata["diagnostics"].get("variant_source_sha256")
+            if source is not None:
+                provenance["variant_source_sha256"] = source
+        state = code_state()
+        results["published_with"] = {
+            "publisher": state,
+            "run_receipt_sha256": sha256_path(run.directory / RECEIPT_FILE)[0],
+        }
+        # A standalone splice has no single set of full-population chunks
+        # with restored benefits from which to compute the held-out tables.
+        if run.variant != RESTORE:
+            results["held_out_checks"] = held_out_checks(run)
+            results["published_with"]["admin_checks"] = state
+        if sensitivity_dirs:
+            results["sensitivities"] = [
+                sensitivity(path, persons, run.metadata)
+                for path in sensitivity_dirs
+            ]
     write_outputs(results, out_dir)
     return results
 
@@ -705,11 +736,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--out-dir", type=Path, default=Path("public/data"))
     parser.add_argument("--allow-variant", action="store_true")
-    parser.add_argument(
-        "--checks-dir",
-        type=Path,
-        help="Directory of admin_checks tables for this run to include.",
-    )
     parser.add_argument(
         "--sensitivity",
         type=Path,
@@ -722,7 +748,6 @@ def main(argv: list[str] | None = None) -> None:
         args.run_dir,
         args.out_dir,
         args.allow_variant,
-        args.checks_dir,
         args.sensitivity,
     )
 

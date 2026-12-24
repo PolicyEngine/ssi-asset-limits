@@ -1,12 +1,27 @@
 {
-  "persons.csv.gz": "0335610b27b9e845cb2ab2058fc74d85d0ebc4d481f5c32ed4acd762061faef5",
-  "persons_diagnostics.csv.gz": "eb8d81c280283e544a9c6d4062d1b08bf5b1d66e317b2044ce49d79d46a11bbd",
-  "chunk:chunk_0000.h5": "3680b27d1f173f53021a98bbaecddeca93431a63b28492fea32409c95fbadc93",
-  "chunk:chunk_0001.h5": "e14f88f1f18c08849f6fbaf49b64854d1169b35d9586cd56cb969539d5c358a5",
-  "chunk:chunk_0002.h5": "df0035522367e60dbf317615a84da1cdcf50262b931ccacb4125557cb7ccade6",
-  "chunk:chunk_0003.h5": "7d3f8e36e5be01372ff3d39bff0f3330d4b4e481f1fe9dc701adb31f00862dab",
-  "chunk:chunk_0004.h5": "32d5741574fdbf7fdda7bee46b1c7bcdd03716f59d4411ecbc421e14b8f5089b",
-  "chunk:chunk_0005.h5": "bae9e975509d0015ae0191c43d09d2a7bf75c9cda9a7a5a86d1f1eca1652d898",
-  "chunk:chunk_0006.h5": "75fb0d8dfb105a7a72399349911f1948c3e522f70ca472213f0e263ed812e77d",
-  "chunk:chunk_0007.h5": "6c42f832a83e07516cf131c1009548d3b3cf9456f4e4a71fd9d128ea25f04a49"
+  "inputs": {
+    "persons.csv.gz": "0335610b27b9e845cb2ab2058fc74d85d0ebc4d481f5c32ed4acd762061faef5",
+    "persons_diagnostics.csv.gz": "eb8d81c280283e544a9c6d4062d1b08bf5b1d66e317b2044ce49d79d46a11bbd",
+    "run_metadata.json": "4608cfb61a2df64a233b01f7e464ca5cadbd92981da130c35c57e5b33271fb2d",
+    "chunk:chunk_0000.h5": "3680b27d1f173f53021a98bbaecddeca93431a63b28492fea32409c95fbadc93",
+    "chunk:chunk_0001.h5": "e14f88f1f18c08849f6fbaf49b64854d1169b35d9586cd56cb969539d5c358a5",
+    "chunk:chunk_0002.h5": "df0035522367e60dbf317615a84da1cdcf50262b931ccacb4125557cb7ccade6",
+    "chunk:chunk_0003.h5": "7d3f8e36e5be01372ff3d39bff0f3330d4b4e481f1fe9dc701adb31f00862dab",
+    "chunk:chunk_0004.h5": "32d5741574fdbf7fdda7bee46b1c7bcdd03716f59d4411ecbc421e14b8f5089b",
+    "chunk:chunk_0005.h5": "bae9e975509d0015ae0191c43d09d2a7bf75c9cda9a7a5a86d1f1eca1652d898",
+    "chunk:chunk_0006.h5": "75fb0d8dfb105a7a72399349911f1948c3e522f70ca472213f0e263ed812e77d",
+    "chunk:chunk_0007.h5": "6c42f832a83e07516cf131c1009548d3b3cf9456f4e4a71fd9d128ea25f04a49"
+  },
+  "tables": {
+    "recipients_by_fine_age.csv": "8b823af87139aaa5a1131bea246d1c5c311df9bb3d4c697fa4b5328c5b4a0345",
+    "recipients_with_social_security.csv": "35312ac6e28fd9e56d3004bd3a4d9f4aa0f3dc5439756732d58eb0d83fdb5f55",
+    "recipients_by_marital_status.csv": "2f1ad6aac36a20735ac1f144d60dbe50fca39f79482787f551797562c16208b5",
+    "resources_of_the_eligible.csv": "7262b676df59a14b83ae805cbfa00b72ddf657fcaf081a3be4ceb8755564855a",
+    "new_recipient_decomposition.csv": "95197d0a19f38476e2b69541305394c368a373cbd3ef81f28f9a74d549936df9",
+    "new_recipients_by_reporting.csv": "ae3489e356b265172b7157584e3f99f48baa601e4661ebca721843fe0d650989",
+    "new_recipients_by_marital_status.csv": "33d176dcf152cb57ed60d7ef7d6ca52d6c4474494f602ff63cfc2b1dbf3c2b6d",
+    "children.csv": "527190cb56650c28fe5f09d93ed29fae04d3b62f98901798ea826a5a1def614c",
+    "new_recipients_with_erased_social_security.csv": "46b13cf91ab339117543d2fbefdc7f13675918cca47d7658a2c010bcbd2910f9",
+    "pool_definition_check.csv": "81c51ceaa9707d3c6256720ee5cd787f31915a5e39fa92848d09c7e3e22da321"
+  }
 }

@@ -1,15 +1,21 @@
+import gzip
+import json
+
 import pandas as pd
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 from ssi_asset_limits.admin_checks import (
+    RECEIPT_DIGEST_FILE,
+    SOCIAL_SECURITY_COLUMNS,
     SSA_AGE_SHARES,
     SSA_MARITAL,
     SSA_WITH_SOCIAL_SECURITY,
     _weighted_median,
     check_reporters_take_up,
     children,
+    compute_checks,
     eligible_apart_from_resources,
     load_frame_inputs,
     new_recipient_decomposition,
@@ -21,6 +27,16 @@ from ssi_asset_limits.admin_checks import (
     recipients_by_marital_status,
     recipients_with_social_security,
     resources_of_the_eligible,
+    run_checks,
+)
+from ssi_asset_limits.microcosm_run import SCENARIOS
+from ssi_asset_limits.run_receipt import (
+    TABLES,
+    LegacyRun,
+    code_digest,
+    open_run,
+    sha256_path,
+    write_receipt,
 )
 
 
@@ -366,3 +382,353 @@ def test_reporters_must_carry_the_take_up_flag():
     persons.loc[0, "takes_up_ssi_if_eligible_baseline"] = 0
     with pytest.raises(ValueError, match="1 CPS SSI reporters"):
         check_reporters_take_up(persons)
+
+
+@pytest.fixture
+def run_inputs(tmp_path):
+    """Person 4 accounts for 10% of new older recipients and has erased SS."""
+    people = toy_persons()
+    people.loc[3:4, "person_weight"] = [90, 10]
+    people.loc[3:4, "ssi_ten_twenty"] = 100
+    people.loc[4, "has_social_security"] = False
+    people.loc[3, "takes_up_ssi_if_eligible_baseline"] = 1
+    persons = people[
+        [
+            "person_id",
+            "person_weight",
+            "age",
+            "ssi_countable_resources",
+            "ssi_baseline",
+            "ssi_ten_twenty",
+            "ssi_no_limit",
+        ]
+    ].copy()
+    diagnostics = people.drop(
+        columns=[
+            *persons.columns.drop("person_id"),
+            "has_social_security",
+            "social_security_erased",
+            "reported_social_security",
+            "reports_ssi",
+            "marital_unit_size",
+        ]
+    ).iloc[::-1]
+    chunk = pd.DataFrame(
+        {
+            "person_id": people.person_id,
+            "person_source_id": people.person_id.astype(float),
+            "person_marital_unit_id": people.marital_unit_id,
+            "SSI_VAL": people.reports_ssi * 100.0,
+            "SS_VAL": people.reported_social_security.astype(float),
+            **dict.fromkeys(SOCIAL_SECURITY_COLUMNS, 0.0),
+        }
+    )
+    chunk["social_security_retirement"] = people.has_social_security * 100.0
+    path = str(tmp_path / "chunk.h5")
+    counts = {"person_count": len(people), "household_count": 5}
+    manifest = {
+        **counts,
+        "chunk_paths": [path],
+        "chunk_count": 1,
+        "chunks": [{"path": path, **counts}],
+        "nesting": {"person_count": len(people)},
+    }
+    return {
+        "persons": persons,
+        "diagnostics": diagnostics,
+        "chunk": chunk,
+        "manifest": manifest,
+    }
+
+
+def _write_run(directory, data):
+    data["persons"].to_csv(directory / "persons.csv.gz", index=False)
+    data["diagnostics"].to_csv(
+        directory / "persons_diagnostics.csv.gz", index=False
+    )
+    households = pd.DataFrame({"household_id": range(5)})
+    households.to_csv(directory / "households.csv.gz", index=False)
+    with pd.HDFStore(directory / "chunk.h5", "w") as store:
+        store.put("person", data["chunk"])
+        store.put("household", households)
+    manifest = data["manifest"]
+    digest, _ = sha256_path(directory / "chunk.h5")
+    manifest["chunks"][0]["sha256"] = digest
+    provenance = {
+        "analysis_year": 2026,
+        "policyengine_version": "test",
+        "bundle_id": "us-test",
+        "dataset_sha256": "b" * 64,
+    }
+    common = {
+        "variant": None,
+        "variant_source_sha256": None,
+        "code_digest": code_digest(),
+        "bundle_manifest_sha256": "a" * 64,
+    }
+    outputs = {name: sha256_path(directory / name)[0] for name in TABLES}
+    manifest.update(
+        **common,
+        source_sha256=provenance["dataset_sha256"],
+        workers=[
+            {
+                **common,
+                "scenario": scenario,
+                "bundle_id": provenance["bundle_id"],
+                "chunk": manifest["chunk_paths"][0],
+                "chunk_sha256": digest,
+                "output_sha256": outputs,
+            }
+            for scenario in SCENARIOS
+        ],
+    )
+    (directory / "run_metadata.json").write_text(
+        json.dumps({"provenance": provenance, "diagnostics": manifest})
+    )
+    write_receipt(directory)
+
+
+def _run_checks(directory, data):
+    _write_run(directory, data)
+    return run_checks(directory, directory / "checks")
+
+
+def test_admin_writes_tables_and_run_receipt_digest(tmp_path, run_inputs):
+    tables = _run_checks(tmp_path, run_inputs)
+    checks = tmp_path / "checks"
+    digest, _ = sha256_path(tmp_path / "run_receipt.json")
+    assert (checks / RECEIPT_DIGEST_FILE).read_text().strip() == digest
+    for name, table in tables.items():
+        assert (checks / f"{name}.csv").read_text() == table.to_csv(
+            index=False
+        )
+
+
+def test_run_checks_aligns_complete_inputs_by_id(tmp_path, run_inputs):
+    tables = _run_checks(tmp_path, run_inputs)
+    erased = tables["new_recipients_with_erased_social_security"].set_index(
+        ["scenario", "age_band"]
+    )
+    reporting = tables["new_recipients_by_reporting"].set_index(
+        ["scenario", "age_band"]
+    )
+    assert erased.loc[("ten_twenty", "65 or older"), "share_pct"] == 10
+    assert reporting.loc[("ten_twenty", "18-64"), "share_pct"] == 100
+
+
+@pytest.mark.parametrize("source", ["persons", "diagnostics", "chunk"])
+@pytest.mark.parametrize("problem", ["drop", "different", "duplicate", "null"])
+def test_run_checks_requires_identical_person_ids(
+    tmp_path, run_inputs, source, problem
+):
+    frame = run_inputs[source]
+    if problem == "drop":
+        run_inputs[source] = frame.drop(index=4)
+    else:
+        frame.loc[4, "person_id"] = {
+            "different": 99,
+            "duplicate": 3,
+            "null": float("nan"),
+        }[problem]
+    with pytest.raises(ValueError, match="person_id|person_count"):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize(
+    "scope,key",
+    [
+        ("total", "person_count"),
+        ("total", "household_count"),
+        ("nesting", "person_count"),
+        ("chunk", "person_count"),
+        ("chunk", "household_count"),
+    ],
+)
+def test_run_checks_validates_metadata_counts(
+    tmp_path, run_inputs, scope, key
+):
+    manifest = run_inputs["manifest"]
+    counts = {
+        "total": manifest,
+        "nesting": manifest["nesting"],
+        "chunk": manifest["chunks"][0],
+    }[scope]
+    counts[key] -= 1
+    with pytest.raises(ValueError, match=key):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["SS_VAL", "SSI_VAL", "person_source_id", *SOCIAL_SECURITY_COLUMNS],
+)
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_run_checks_rejects_unobserved_inputs(
+    tmp_path, run_inputs, column, value
+):
+    # Person 2 is the only new working-age reporter. Person 4 has erased SS.
+    row = 2 if column == "SSI_VAL" else 4
+    run_inputs["chunk"].loc[row, column] = value
+    with pytest.raises(ValueError, match=column):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize(
+    "source,column",
+    [
+        ("persons", "person_weight"),
+        ("persons", "age"),
+        ("persons", "ssi_ten_twenty"),
+        ("diagnostics", "takes_up_ssi_if_eligible_baseline"),
+    ],
+)
+def test_run_checks_rejects_missing_run_values(
+    tmp_path, run_inputs, source, column
+):
+    run_inputs[source].loc[4, column] = float("nan")
+    with pytest.raises(ValueError, match=column):
+        _run_checks(tmp_path, run_inputs)
+
+
+def test_admin_refuses_legacy_runs(tmp_path, run_inputs):
+    _write_run(tmp_path, run_inputs)
+    (tmp_path / "run_receipt.json").unlink()
+    with pytest.raises(LegacyRun):
+        run_checks(tmp_path, tmp_path / "checks")
+
+
+def test_admin_refuses_substituted_persons(tmp_path, run_inputs):
+    _run_checks(tmp_path, run_inputs)
+    run_inputs["persons"].loc[4, "ssi_ten_twenty"] = 0
+    run_inputs["persons"].to_csv(tmp_path / "persons.csv.gz", index=False)
+    with pytest.raises(ValueError, match="differs from the run receipt"):
+        run_checks(tmp_path, tmp_path / "checks")
+    assert not (tmp_path / "checks" / RECEIPT_DIGEST_FILE).exists()
+
+
+def test_compute_checks_uses_verified_table_bytes(tmp_path, run_inputs):
+    _write_run(tmp_path, run_inputs)
+    with open_run(tmp_path) as run:
+        (tmp_path / "persons.csv.gz").unlink()
+        (tmp_path / "persons_diagnostics.csv.gz").unlink()
+        tables = compute_checks(run)
+    assert "recipients_by_fine_age" in tables
+
+
+@pytest.mark.parametrize(
+    "source,column",
+    [
+        ("persons", "ssi_ten_twenty"),
+        ("diagnostics", "takes_up_ssi_if_eligible_baseline"),
+    ],
+)
+def test_admin_refuses_duplicate_measurement_headers(
+    tmp_path, run_inputs, source, column
+):
+    frame = run_inputs[source]
+    frame.insert(0, column, 0, allow_duplicates=True)
+    with pytest.raises(ValueError, match="repeated columns"):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize("table", ["persons", "persons_diagnostics"])
+def test_admin_refuses_ragged_rows(tmp_path, run_inputs, table):
+    _write_run(tmp_path, run_inputs)
+    path = tmp_path / f"{table}.csv.gz"
+    rows = gzip.decompress(path.read_bytes()).splitlines(keepends=True)
+    rows[1] = b"extra," + rows[1]
+    path.write_bytes(gzip.compress(b"".join(rows)))
+    write_receipt(tmp_path)
+    with pytest.raises(ValueError, match="row 2"):
+        run_checks(tmp_path, tmp_path / "checks")
+
+
+@pytest.mark.parametrize("column", ["age", "ssi_ten_twenty", "person_weight"])
+def test_admin_checks_shared_columns_by_person(tmp_path, run_inputs, column):
+    diagnostics = run_inputs["diagnostics"]
+    diagnostics[column] = run_inputs["persons"][column]
+    # Diagnostics deliberately have the reverse person order.
+    _run_checks(tmp_path, run_inputs)
+    diagnostics.loc[4, column] = 0
+    with pytest.raises(ValueError, match=f"disagree on {column}"):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize("value", [True, float("inf")])
+def test_admin_refuses_invalid_shared_ids(tmp_path, run_inputs, value):
+    for name in ("persons", "diagnostics"):
+        run_inputs[name]["household_id"] = value
+    with pytest.raises(ValueError, match="invalid household_id"):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize(
+    "source,column",
+    [
+        ("persons", "age"),
+        ("persons", "person_weight"),
+        ("persons", "ssi_baseline"),
+        ("persons", "ssi_ten_twenty"),
+        ("persons", "ssi_no_limit"),
+        ("chunk", "SSI_VAL"),
+        ("chunk", "SS_VAL"),
+        *(("chunk", name) for name in SOCIAL_SECURITY_COLUMNS),
+    ],
+)
+def test_admin_refuses_negative_observations(
+    tmp_path, run_inputs, source, column
+):
+    run_inputs[source].loc[4, column] = -1
+    with pytest.raises(ValueError, match=f"negative {column}"):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize(
+    "source,column",
+    [
+        ("persons", "age"),
+        ("persons", "person_weight"),
+        ("persons", "ssi_countable_resources"),
+        ("persons", "ssi_baseline"),
+        ("persons", "ssi_ten_twenty"),
+        ("persons", "ssi_no_limit"),
+        ("diagnostics", "marital_unit_id"),
+        ("diagnostics", "is_ssi_eligible_no_limit"),
+        ("diagnostics", "ssi_amount_if_eligible_no_limit"),
+        ("diagnostics", "ssi_countable_income_no_limit"),
+        ("diagnostics", "meets_ssi_resource_test_baseline"),
+        ("diagnostics", "meets_ssi_resource_test_ten_twenty"),
+        ("diagnostics", "meets_ssi_resource_test_no_limit"),
+        ("diagnostics", "takes_up_ssi_if_eligible_baseline"),
+        ("diagnostics", "is_ssi_aged_blind_disabled_baseline"),
+        ("diagnostics", "meets_ssi_disability_criteria_baseline"),
+        ("chunk", "person_marital_unit_id"),
+    ],
+)
+def test_admin_refuses_nonfinite_measurements(
+    tmp_path, run_inputs, source, column
+):
+    frame = run_inputs[source]
+    frame[column] = frame[column].astype(float)
+    frame.loc[4, column] = float("inf")
+    with pytest.raises(ValueError, match=column):
+        _run_checks(tmp_path, run_inputs)
+
+
+@pytest.mark.parametrize(
+    "marital", ["marital_unit_id", "person_marital_unit_id"]
+)
+@pytest.mark.parametrize("dtype", ["int32", "int64"])
+def test_admin_accepts_equivalent_marital_ids(
+    tmp_path, run_inputs, marital, dtype
+):
+    chunk = run_inputs["chunk"]
+    chunk[marital] = chunk.pop("person_marital_unit_id").astype(dtype)
+    tables = _run_checks(tmp_path, run_inputs)
+    couples = tables["new_recipients_by_marital_status"].set_index(
+        ["scenario", "age_band"]
+    )
+    assert couples.loc[("ten_twenty", "18-64"), "with_spouse"] == 30
+    chunk.loc[2, marital] = 3
+    with pytest.raises(ValueError, match="disagree on marital units"):
+        _run_checks(tmp_path, run_inputs)

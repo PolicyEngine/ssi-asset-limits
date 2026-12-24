@@ -1,8 +1,12 @@
 """Reproduce validation checks from a completed certified Microcosm run.
 
 This module reads saved tables only; it never imports or runs the tax model.
-Run ``python -m ssi_asset_limits.microcosm_checks RUN_DIRECTORY`` to write the
-small ``checks.json`` report. SSI amounts in the person table are annual.
+Run ``python -m ssi_asset_limits.microcosm_checks RUN_DIRECTORY`` to print the
+report under a shared run lock. Add ``--out-dir DIRECTORY`` to save the JSON,
+text and monotonicity cases outside the run. Only the runner saves these
+files beside its tables, under its exclusive lock.
+
+SSI amounts in the person table are annual.
 Checks D and E use January 2026 diagnostic flags when the runner records
 monthly flags both as annual fractions and as January snapshots.
 """
@@ -12,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -21,6 +26,7 @@ from .comparators import (
     SSA_FEDERAL_PAYMENT_RECIPIENTS_DEC_2024_TOTAL,
     SSA_SSI_MONTHLY_DEC_2024_URL,
 )
+from .run_receipt import run_lock
 
 SCENARIOS = ("baseline", "ten_twenty", "no_limit")
 AGE_BANDS = (
@@ -608,9 +614,7 @@ def monotonicity_checks(
     }, cases_frame
 
 
-def write_checks(run_directory: str | Path) -> dict:
-    """Read a run and save a deterministic report beside its tables."""
-    run = Path(run_directory)
+def _compute_checks(run: Path) -> tuple[dict, pd.DataFrame]:
     persons = pd.read_csv(run / "persons.csv.gz")
     households = pd.read_csv(run / "households.csv.gz")
     diagnostics = _aligned_diagnostics(
@@ -625,11 +629,29 @@ def write_checks(run_directory: str | Path) -> dict:
         "D_frame": frame_checks(persons, households, diagnostics),
         "E_monotonicity": monotonicity,
     }
-    cases.to_csv(run / "monotonicity_cases.csv.gz", index=False)
-    (run / "checks.json").write_text(
-        json.dumps(checks, indent=2, allow_nan=False) + "\n"
-    )
-    (run / "checks.txt").write_text(format_report(checks) + "\n")
+    return checks, cases
+
+
+def _save_checks(out_dir: Path, checks: dict, cases: pd.DataFrame) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Replace existing files so a link in a report directory cannot redirect
+    # a write into the run.
+    with TemporaryDirectory(dir=out_dir) as directory:
+        temp = Path(directory)
+        cases.to_csv(temp / "monotonicity_cases.csv.gz", index=False)
+        (temp / "checks.json").write_text(
+            json.dumps(checks, indent=2, allow_nan=False) + "\n"
+        )
+        (temp / "checks.txt").write_text(format_report(checks) + "\n")
+        for path in temp.iterdir():
+            path.replace(out_dir / path.name)
+
+
+def write_checks(run_directory: str | Path) -> dict:
+    """Save the report beside the tables under the runner's exclusive lock."""
+    run = Path(run_directory)
+    checks, cases = _compute_checks(run)
+    _save_checks(run, checks, cases)
     return checks
 
 
@@ -734,8 +756,18 @@ def format_report(checks: dict) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
+    parser.add_argument("--out-dir", type=Path)
     arguments = parser.parse_args()
-    checks = write_checks(arguments.run_directory)
+    run = arguments.run_directory.resolve()
+    out_dir = arguments.out_dir
+    if out_dir is not None:
+        out_dir = out_dir.resolve()
+        if out_dir.is_relative_to(run):
+            parser.error("--out-dir must be outside the run directory")
+    with run_lock(run, exclusive=False):
+        checks, cases = _compute_checks(run)
+    if out_dir is not None:
+        _save_checks(out_dir, checks, cases)
     print(format_report(checks))
 
 

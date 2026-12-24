@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import operator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -179,6 +180,35 @@ def _subset_extra_table(
     return value
 
 
+def _chunk_matches(
+    path: Path, tables: dict[str, pd.DataFrame | pd.Series]
+) -> bool:
+    """Compare every saved table to the partition rebuilt from the source."""
+    if not path.is_file():
+        return False
+    try:
+        with pd.HDFStore(path, "r") as store:
+            if set(store.keys()) != tables.keys():
+                return False
+            for key, expected in tables.items():
+                saved = store[key]
+                if not expected.equals(saved):
+                    return False
+                # equals ignores names and some axis dtypes.
+                if not expected.index.identical(saved.index):
+                    return False
+                if isinstance(expected, pd.DataFrame):
+                    if not expected.columns.identical(saved.columns):
+                        return False
+                elif expected.name != saved.name:
+                    return False
+    except Exception:
+        # A partial file can fail in HDF5, PyTables or pandas decoding.
+        # Only the old chunk is optional. Source and write errors propagate.
+        return False
+    return True
+
+
 def split_household_dataset(
     source: Path,
     output_dir: Path,
@@ -253,15 +283,25 @@ def split_household_dataset(
             for entity, value in entities.items()
         }
         path = output_dir / f"chunk_{len(chunks):04d}.h5"
-        with pd.HDFStore(path, "w", complevel=1, complib="zlib") as out:
-            for key, value in tables.items():
-                entity = key.strip("/")
-                subset = (
-                    subsets[entity]
-                    if entity in ENTITIES
-                    else _subset_extra_table(value, selected_ids)
-                )
-                out.put(key, subset, format="fixed")
+        batch = {
+            key: (
+                subsets[key.strip("/")]
+                if key.strip("/") in ENTITIES
+                else _subset_extra_table(value, selected_ids)
+            )
+            for key, value in tables.items()
+        }
+        # Fixed-format HDF can change bytes on every write. Preserve the
+        # original file (and its workers' input hash) if all tables match.
+        if not _chunk_matches(path, batch):
+            with TemporaryDirectory(dir=output_dir) as directory:
+                temporary = Path(directory) / path.name
+                with pd.HDFStore(
+                    temporary, "w", complevel=1, complib="zlib"
+                ) as out:
+                    for key, value in batch.items():
+                        out.put(key, value, format="fixed")
+                temporary.replace(path)
         chunks.append(
             {
                 "path": str(path),
